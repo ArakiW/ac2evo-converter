@@ -1,0 +1,758 @@
+"""Automated test suite & zero-dangling-reference validator for ac2evo."""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Set
+
+from PIL import Image
+
+from ac2evo.ac1_reader import EncryptedModError, _acd_key_from_car_name, parse_kn5_file, read_acd_archive
+from ac2evo.car_assembler import ConvertOptions, convert_ac1_car_to_evo
+from ac2evo.kspkg import (
+    KSPKG_TABLE_ALIGN,
+    KSPKG_TABLE_SIZE,
+    KsPkgReader,
+    KsPkgWriter,
+    fnv1a64_utf16le_lower,
+)
+from ac2evo.proto_loader import get_message_class
+from ac2evo.sdk_bridge import OfficialAssetCatalog, detect_environment
+from ac2evo.texture_converter import TILE_BYTES, image_to_evo_texture
+
+
+def _collect_string_paths(msg) -> Set[str]:
+    """Recursively collect all string fields inside a Protobuf message that look like asset paths."""
+    paths: Set[str] = set()
+    for field, val in msg.ListFields():
+        if field.type == field.TYPE_STRING:
+            vals = val if field.is_repeated else [val]
+            for s in vals:
+                if s and ("\\" in s or "/" in s) and not s.startswith("event:/"):
+                    if any(
+                        s.lower().endswith(ext)
+                        for ext in (
+                            ".mesh", ".material", ".texture", ".tyre", ".tyremesh", ".tyretextures",
+                            ".car", ".carengine", ".drivetrain", ".gearbox", ".clutch", ".brakesystem",
+                            ".suspension", ".coilover", ".wing", ".curve", ".turbo", ".carsetup",
+                            ".carsetuplimits", ".aicardata", ".actor", ".scene", ".bank",
+                            ".mechanicalcarpreset", ".visualcarpreset", ".carfinalstate",
+                            ".compatibletyres", ".compatiblerim", ".rimmesh", ".cardesign", ".design",
+                            ".carlightingsystem", ".caranalogicsystem", ".carledsystem",
+                            ".carwipersystem", ".carexhaustbackfire", ".oemmultilayercolor",
+                            ".animation", ".html",
+                        )
+                    ):
+                        paths.add(s.replace("/", "\\").lower())
+        elif field.type == field.TYPE_MESSAGE:
+            if field.is_repeated:
+                if field.message_type.GetOptions().map_entry:
+                    for k in val:
+                        v = val[k]
+                        if hasattr(v, "ListFields"):
+                            paths.update(_collect_string_paths(v))
+                else:
+                    for item in val:
+                        paths.update(_collect_string_paths(item))
+            else:
+                paths.update(_collect_string_paths(val))
+    return paths
+
+
+class TestAc2EvoCore(unittest.TestCase):
+    def test_fnv1a_matches_official_sdk_kspkg(self):
+        env = detect_environment()
+        if not env.sdk_kspkg or not env.sdk_kspkg.is_file():
+            self.skipTest("AC EVO SDK not installed")
+        r = KsPkgReader(env.sdk_kspkg)
+        ents = r.list_entries()
+        self.assertGreater(len(ents), 1000)
+        for ent in ents[:50]:
+            self.assertEqual(fnv1a64_utf16le_lower(ent.path), ent.path_hash, f"Hash mismatch for {ent.path}")
+
+    def test_kspkg_roundtrip_spec(self):
+        with tempfile.TemporaryDirectory() as td:
+            pkg = Path(td) / "test.kspkg"
+            w = KsPkgWriter()
+            w.add_bytes(r"content\cars\demo\demo.moddedcarcontent", b"\x10\x01hello")
+            w.add_bytes(r"content\cars\demo\textures\a.texturemips", b"\xAB" * 65536)
+            count, total_bytes = w.write(pkg)
+
+            # Table must be 64 MiB aligned on 1 MiB payload boundary
+            payload_region = total_bytes - KSPKG_TABLE_SIZE
+            self.assertEqual(payload_region % KSPKG_TABLE_ALIGN, 0)
+            self.assertGreaterEqual(count, 5)  # 2 files + ancestor dirs
+
+            r = KsPkgReader(pkg)
+            ents = r.list_entries()
+            self.assertEqual([e.path_hash for e in ents], sorted(e.path_hash for e in ents))
+            e_mod = r.get_entry(r"content\cars\demo\demo.moddedcarcontent")
+            e_mips = r.get_entry(r"content\cars\demo\textures\a.texturemips")
+            e_dir = r.get_entry(r"content\cars\demo")
+            self.assertIsNotNone(e_mod)
+            self.assertIsNotNone(e_mips)
+            self.assertIsNotNone(e_dir)
+            self.assertTrue(e_dir.is_dir)
+            self.assertFalse(e_mod.is_dir)
+            self.assertFalse(e_mips.is_dir)
+            self.assertTrue(e_mod.is_encrypted)
+            self.assertFalse(e_mips.is_encrypted)
+            self.assertEqual(r.read_bytes(e_mod.path), b"\x10\x01hello")
+            self.assertEqual(r.read_bytes(e_mips.path), b"\xAB" * 65536)
+
+    def test_texture_tiling_exact_64kb_multiple(self):
+        img = Image.new("RGBA", (256, 128), (220, 40, 30, 255))
+        ct = image_to_evo_texture(img, is_srgb=True, max_dim=256, generate_mips=True)
+        TM = get_message_class("TextureMetadata")
+        tm = TM()
+        tm.ParseFromString(ct.texture_meta_bytes)
+        self.assertTrue(tm.isTiled)
+        self.assertEqual(tm.width, 256)
+        self.assertEqual(tm.height, 128)
+        self.assertEqual(len(ct.texture_mips_bytes), sum(tm.tilingInfo.tileCountForSubresource) * TILE_BYTES)
+        self.assertEqual(len(tm.tilingInfo.rowPitchForTile), sum(tm.tilingInfo.tileCountForSubresource))
+
+    def test_aspect_preserving_car_thumbnail_no_squish(self):
+        import io
+        import numpy as np
+        from ac2evo.texture_converter import compose_aspect_preserving_thumbnail, make_car_thumbnail_texture
+
+        # Draw a perfect 200x200 red circle centered inside a 1022x575 (16:9) studio image
+        w, h = 1022, 575
+        yy, xx = np.mgrid[0:h, 0:w]
+        dist = np.sqrt((xx - w / 2.0) ** 2 + (yy - h / 2.0) ** 2)
+        arr = np.full((h, w, 4), (16, 18, 22, 255), dtype=np.uint8)
+        arr[dist <= 100.0] = (230, 30, 30, 255)
+        src = Image.fromarray(arr, mode="RGBA")
+
+        sq = compose_aspect_preserving_thumbnail(src, size=1024)
+        self.assertEqual(sq.size, (1024, 1024))
+        sq_arr = np.asarray(sq)
+        red_mask = (sq_arr[:, :, 0] > 180) & (sq_arr[:, :, 1] < 80)
+        ys, xs = np.where(red_mask)
+        circle_w = int(xs.max() - xs.min())
+        circle_h = int(ys.max() - ys.min())
+        # Circle MUST remain 1:1 round (ratio ~1.00), NOT horizontally squished (~0.56)!
+        ratio = circle_w / max(1.0, float(circle_h))
+        self.assertAlmostEqual(ratio, 1.0, delta=0.03, msg=f"Thumbnail aspect squished: {circle_w}x{circle_h}")
+
+        # Verify serialized TextureMetadata is 1024x1024 matching official AC EVO thumbnails
+        buf = io.BytesIO()
+        src.convert("RGB").save(buf, format="JPEG", quality=92)
+        ct = make_car_thumbnail_texture(buf.getvalue(), size=1024)
+        TM = get_message_class("TextureMetadata")
+        tm = TM(); tm.ParseFromString(ct.texture_meta_bytes)
+        self.assertEqual((tm.width, tm.height), (1024, 1024))
+        self.assertTrue(tm.isTiled)
+
+    def test_encrypted_kn5_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake = Path(td) / "locked.kn5"
+            fake.write_bytes(b"FAKE99" + b"\xff" * 64)
+            with self.assertRaises(EncryptedModError):
+                parse_kn5_file(fake)
+
+    def test_acd_key_exact_real_cars(self):
+        env = detect_environment()
+        if not env.ac1_cars_dir:
+            self.skipTest("AC1 not installed")
+        ab = env.ac1_cars_dir / "abarth500" / "data.acd"
+        if not ab.is_file():
+            self.skipTest("abarth500 not found")
+        files = read_acd_archive(ab, "abarth500")
+        self.assertIn("drivetrain.ini", files)
+        self.assertIn("FWD", files["drivetrain.ini"].decode("utf-8", errors="ignore"))
+        self.assertIn("STRUT", files["suspensions.ini"].decode("utf-8", errors="ignore"))
+
+    def test_end_to_end_zero_dangling_references(self):
+        env = detect_environment()
+        if not (env.ac1_cars_dir and env.evo_content_kspkg and env.sdk_kspkg):
+            self.skipTest("Full AC1 + AC EVO + SDK environment required")
+
+        # Load official path universe (content.kspkg + sdk.kspkg)
+        base_paths: Set[str] = set()
+        for pkg in (env.evo_content_kspkg, env.sdk_kspkg):
+            r_base = KsPkgReader(pkg)
+            for e in r_base.list_entries():
+                base_paths.add(e.path.lower())
+
+        catalog = OfficialAssetCatalog(env)
+        test_cars = [c for c in ("a3dr_ferrari_512tr_s1", "amy_honda_ek9_turbo") if (env.ac1_cars_dir / c).is_dir()]
+        self.assertTrue(test_cars, "No test AC1 cars found")
+
+        with tempfile.TemporaryDirectory() as td:
+            for cname in test_cars:
+                res = convert_ac1_car_to_evo(
+                    env.ac1_cars_dir / cname,
+                    options=ConvertOptions(install_to_mods=False, output_dir=Path(td), max_texture_size=512),
+                    env=env,
+                    catalog=catalog,
+                )
+                self.assertTrue(res.kspkg_path.is_file())
+                self.assertTrue(res.json_path.is_file())
+
+                r_mod = KsPkgReader(res.kspkg_path)
+                mod_paths = {e.path.lower() for e in r_mod.list_entries()}
+                universe = base_paths | mod_paths
+
+                # Parse EVERY protobuf file inside the generated .kspkg and check every referenced path!
+                ext_cls = {
+                    ".moddedcarcontent": "ModdedCarContentData",
+                    ".actor": "ActorData",
+                    ".scene": "SceneData",
+                    ".car": "CarData",
+                    ".carengine": "EngineData",
+                    ".drivetrain": "DrivetrainData",
+                    ".gearbox": "GearBoxData",
+                    ".clutch": "ClutchData",
+                    ".brakesystem": "BrakesData",
+                    ".suspension": "SuspensionGeometryData",
+                    ".coilover": "CoiloverData",
+                    ".wing": "WingData",
+                    ".carsetup": "CarSetupData",
+                    ".carsetuplimits": "CarSetupDataLimits",
+                    ".aicardata": "AiCarData",
+                    ".carfinalstate": "CarFinalStateData",
+                    ".mechanicalcarpreset": "MechanicalCarPresetData",
+                    ".visualcarpreset": "VisualCarPresetData",
+                    ".compatibletyres": "CompatibleTyresData",
+                    ".compatiblerim": "CompatibleRimData",
+                    ".rimmesh": "RimMeshData",
+                    ".cardesign": "CarDesignData",
+                    ".design": "DesignData",
+                    ".mesh": "MeshData",
+                    ".material": "MaterialData",
+                    ".texture": "TextureMetadata",
+                }
+                missing = []
+                for ent in r_mod.list_entries():
+                    if ent.is_dir:
+                        continue
+                    ext = Path(ent.path).suffix.lower()
+                    if ext in ext_cls:
+                        msg = get_message_class(ext_cls[ext])()
+                        msg.ParseFromString(r_mod.read_bytes(ent.path))
+                        if ext == ".texture":
+                            # Verify companion .texturemips exists!
+                            if (ent.path.lower() + "mips") not in mod_paths:
+                                missing.append((ent.path, ent.path + "mips"))
+                            continue
+                        for ref in _collect_string_paths(msg):
+                            if ref not in universe:
+                                missing.append((ent.path, ref))
+
+                self.assertEqual(missing, [], f"Dangling references in {cname}.kspkg: {missing[:10]}")
+
+                # Verify required runtime invariants (directory flag, EXT_DISC, blur rim batches, 4-corner setup)
+                car_dir_ent = r_mod.get_entry(f"content\\cars\\{res.car_id}")
+                self.assertIsNotNone(car_dir_ent)
+                self.assertTrue(car_dir_ent.is_dir)
+                ext_mesh = get_message_class("MeshData")()
+                ext_mesh.ParseFromString(r_mod.read_bytes(f"content\\cars\\{res.car_id}\\meshes\\{res.car_id}_exterior.mesh"))
+                self.assertIn("EXT_DISC", {b.name for b in ext_mesh.lods[0].batches})
+                setup_msg = get_message_class("CarSetupData")()
+                setup_msg.ParseFromString(r_mod.read_bytes(f"content\\cars\\{res.car_id}\\data\\setup\\{res.car_id}.carsetup"))
+                self.assertEqual(len(setup_msg.dampers), 4)
+                self.assertEqual(len(setup_msg.alignments), 4)
+                self.assertEqual(len(setup_msg.aero.collar_positions_mm), 4)
+                if "final_state_path" in setup_msg.DESCRIPTOR.fields_by_name:
+                    self.assertTrue(setup_msg.final_state_path.lower().endswith(".carfinalstate"))
+                    self.assertIn(setup_msg.final_state_path.lower(), mod_paths)
+                    self.assertEqual(setup_msg.version, 2)
+                limits_msg = get_message_class("CarSetupDataLimits")()
+                limits_msg.ParseFromString(r_mod.read_bytes(f"content\\cars\\{res.car_id}\\data\\setup\\{res.car_id}.carsetuplimits"))
+                if "collar_positions_mm" in limits_msg.aero.DESCRIPTOR.fields_by_name:
+                    self.assertEqual(len(limits_msg.aero.collar_positions_mm), 4)
+                self.assertGreaterEqual(len(catalog.tyres), 250)
+                self.assertTrue(any("_li" in t.tyre_path.lower() for t in catalog.tyres))
+
+                # Verify companion .json is valid ListCarsResponse JSON
+                jdata = json.loads(res.json_path.read_text(encoding="utf-8"))
+                self.assertIn("cars", jdata)
+                self.assertEqual(len(jdata["cars"]), 1)
+                self.assertTrue(jdata["cars"][0]["name"].startswith(res.car_id))
+                self.assertEqual(jdata["cars"][0]["displayName"], res.display_name)
+
+    def test_curve_sanitization_single_point_unsorted_nan(self):
+        env = detect_environment()
+        if not (env.sdk_editor_exe or env.evo_game_exe):
+            self.skipTest("AC EVO / SDK required for protobuf descriptors")
+        get_message_class("CurveDataEx", env.sdk_editor_exe or env.evo_game_exe)
+        from ac2evo.physics_converter import _make_curve_ex
+
+        CurveEx = get_message_class("CurveDataEx")
+        # 1-point constant aero LUT -> expanded to 2 finite sorted points
+        c1 = CurveEx()
+        c1.ParseFromString(_make_curve_ex([(0.0, 0.25)]))
+        self.assertGreaterEqual(len(c1.points), 2)
+        self.assertLess(c1.points[0].t, c1.points[1].t)
+        self.assertAlmostEqual(c1.points[0].value, 0.25, places=5)
+        self.assertAlmostEqual(c1.points[1].value, 0.25, places=5)
+
+        # Unsorted + duplicate + NaN -> strictly increasing finite curve
+        c2 = CurveEx()
+        c2.ParseFromString(_make_curve_ex([(5000.0, -40.0), (float("nan"), 1.0), (1000.0, -5.0), (1000.0, -10.0), (0.0, 0.0)]))
+        ts = [p.t for p in c2.points]
+        self.assertEqual(len(ts), 3)
+        self.assertEqual(ts, sorted(ts))
+        self.assertTrue(all(ts[i] < ts[i + 1] for i in range(len(ts) - 1)))
+
+    def test_uncompressed_dds_fast_decoder(self):
+        import struct
+        import numpy as np
+        from ac2evo.texture_converter import _try_decode_uncompressed_dds
+
+        # Build a synthetic 8x4 uncompressed 32-bit BGRA DDS
+        w, h = 8, 4
+        hdr = bytearray(128)
+        hdr[0:4] = b"DDS "
+        struct.pack_into("<7I", hdr, 4, 124, 0x1007, h, w, w * 4, 0, 1)
+        struct.pack_into("<II4s5I", hdr, 76, 32, 0x41, b"\x00\x00\x00\x00", 32, 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000)
+        # Pixel BGRA = (10, 20, 200, 255) -> RGBA = (200, 20, 10, 255)
+        pixels = np.tile(np.array([10, 20, 200, 255], dtype=np.uint8), (h, w, 1)).tobytes()
+        img = _try_decode_uncompressed_dds(bytes(hdr) + pixels)
+        self.assertIsNotNone(img)
+        self.assertEqual(img.size, (w, h))
+        self.assertEqual(img.getpixel((0, 0)), (200, 20, 10, 255))
+
+    def test_nan_transform_and_long_names_guarded(self):
+        import numpy as np
+        from ac2evo.ac1_reader import Ac1Mesh
+        from ac2evo.material_converter import sanitize_name
+        from ac2evo.mesh_converter import _transform_mesh_to_space
+
+        nan_m = np.full((4, 4), np.nan, dtype=np.float32)
+        m = Ac1Mesh(
+            name="DRS",
+            node_path="root/DRS",
+            world_matrix=nan_m,
+            positions=np.zeros((3, 3), dtype=np.float32),
+            normals=np.tile([0.0, 1.0, 0.0], (3, 1)).astype(np.float32),
+            uvs=np.zeros((3, 2), dtype=np.float32),
+            tangents=np.tile([1.0, 0.0, 0.0], (3, 1)).astype(np.float32),
+            indices=np.array([0, 1, 2], dtype=np.uint32),
+            material_id=0,
+            visible=True,
+            renderable=True,
+            transparent=False,
+            cast_shadows=True,
+        )
+        pos, *_ = _transform_mesh_to_space(m)
+        self.assertEqual(len(pos), 0)
+
+        long_stem = sanitize_name("mat_" + "very_long_texture_segment_" * 8)
+        self.assertLessEqual(len(long_stem), 56)
+
+    def test_duplicate_lod0_distance_skipped(self):
+        import numpy as np
+        env = detect_environment()
+        if not (env.sdk_editor_exe or env.evo_game_exe):
+            self.skipTest("AC EVO / SDK required for protobuf descriptors")
+        get_message_class("MeshData", env.sdk_editor_exe or env.evo_game_exe)
+        from ac2evo.mesh_converter import _LodAccumulator, _finalize_mesh_data
+
+        def _make_tri_acc(scale: float) -> _LodAccumulator:
+            acc = _LodAccumulator(bones=[])
+            pos = np.array([[0, 0, 0], [scale, 0, 0], [0, scale, 0]], dtype=np.float32)
+            nrm = np.tile([0.0, 0.0, 1.0], (3, 1)).astype(np.float32)
+            uv = np.zeros((3, 2), dtype=np.float32)
+            tan = np.tile([1.0, 0.0, 0.0, -1.0], (3, 1)).astype(np.float32)
+            idx = np.array([0, 1, 2], dtype=np.uint32)
+            acc.add("EXT_SKIN", "editor/default.material", pos, nrm, uv, tan, idx)
+            return acc
+
+        # Simulate AC1 codriver.kn5 having duplicate IN=0 alongside main body LOD0
+        raw, *_ = _finalize_mesh_data([(0.0, _make_tri_acc(2.0)), (0.0, _make_tri_acc(0.2)), (25.0, _make_tri_acc(1.0))])
+        md = get_message_class("MeshData")()
+        md.ParseFromString(raw)
+        self.assertEqual([round(l.lodIn, 1) for l in md.lods], [0.0, 25.0])
+
+    def test_on_track_drivability_and_fmod_invariants(self):
+        """Regression guard against all fatal on-track physics & audio bugs discovered in retail ACE."""
+        env = detect_environment()
+        if not (env.ac1_cars_dir and env.evo_content_kspkg and env.sdk_kspkg):
+            self.skipTest("Full AC1 + AC EVO + SDK environment required")
+
+        # Build ground-truth set of ALL official FMOD events used across all 71 official AC EVO cars
+        ActorData = get_message_class("ActorData", env.sdk_editor_exe or env.evo_game_exe)
+        r_content = KsPkgReader(env.evo_content_kspkg)
+        official_fmod_events: Set[str] = set()
+        for e in r_content.list_entries():
+            if e.path.lower().endswith(".actor") and e.path.lower().startswith("content\\cars\\"):
+                a = ActorData()
+                a.ParseFromString(r_content.read_bytes(e.path))
+                for ev in a.car.audio_events:
+                    if ev.event:
+                        official_fmod_events.add(ev.event)
+        self.assertGreater(len(official_fmod_events), 100)
+
+        catalog = OfficialAssetCatalog(env)
+        # Test RWD rear-steer turbo (512tr_s1), FWD (ek9_turbo), and AWD (nissan_gtr or audi_sport_quattro)
+        candidates = [
+            "a3dr_ferrari_512tr_s1",
+            "amy_honda_ek9_turbo",
+            "ks_nissan_gtr",
+            "ks_audi_sport_quattro",
+            "ks_mazda_mx5_nd",
+        ]
+        test_cars = [c for c in candidates if (env.ac1_cars_dir / c).is_dir()]
+        self.assertTrue(test_cars)
+
+        CarData = get_message_class("CarData")
+        EngineData = get_message_class("EngineData")
+        DrivetrainData = get_message_class("DrivetrainData")
+        CarSetupData = get_message_class("CarSetupData")
+        CurveEx = get_message_class("CurveDataEx")
+
+        with tempfile.TemporaryDirectory() as td:
+            for cname in test_cars:
+                res = convert_ac1_car_to_evo(
+                    env.ac1_cars_dir / cname,
+                    options=ConvertOptions(install_to_mods=False, output_dir=Path(td), max_texture_size=256),
+                    env=env,
+                    catalog=catalog,
+                )
+                r_mod = KsPkgReader(res.kspkg_path)
+                root = f"content\\cars\\{res.car_id}"
+
+                cd = CarData()
+                cd.ParseFromString(r_mod.read_bytes(f"{root}\\data\\CarData.car"))
+                eng = EngineData()
+                eng.ParseFromString(r_mod.read_bytes(cd.engine_path))
+                drv = DrivetrainData()
+                drv.ParseFromString(r_mod.read_bytes(cd.drivetrain_path))
+                setup = CarSetupData()
+                setup.ParseFromString(r_mod.read_bytes(cd.stock_setup))
+                actor = ActorData()
+                actor.ParseFromString(r_mod.read_bytes(f"{root}\\{res.car_id}.actor"))
+
+                # 1. Engine maps must exist with powerMult == 1.0
+                self.assertGreaterEqual(len(eng.maps), 1, f"{cname}: EngineData.maps is empty")
+                self.assertAlmostEqual(eng.maps[0].powerMult, 1.0, places=3)
+
+                # 2. throttle.curve MUST be on 0..100 scale on both axes (0..1 caps engine to 1% throttle!)
+                th = CurveEx()
+                th.ParseFromString(r_mod.read_bytes(eng.maps[0].throttleResponseCurve))
+                self.assertAlmostEqual(th.points[0].t, 0.0, places=2)
+                self.assertAlmostEqual(th.points[0].value, 0.0, places=2)
+                self.assertAlmostEqual(th.points[-1].t, 100.0, places=2, msg=f"{cname}: throttle.curve t must end at 100")
+                self.assertAlmostEqual(th.points[-1].value, 100.0, places=2, msg=f"{cname}: throttle.curve value must end at 100")
+
+                # 3. coast.curve MUST hold positive idle torque below minimum RPM and negative braking at redline
+                co = CurveEx()
+                co.ParseFromString(r_mod.read_bytes(eng.coastCurve))
+                self.assertGreater(co.points[0].value, 15.0, f"{cname}: coast.curve must hold positive idle torque")
+                self.assertLess(co.points[-1].value, -10.0, f"{cname}: coast.curve must have engine braking at redline")
+
+                # 4. upShiftProfile & downShiftProfile MUST start at 1.0, dip to 0.0, end at 1.0 (clutch engaged!)
+                for prof_path in (cd.clutch.autoclutch.upshiftProfile, cd.clutch.autoclutch.downShiftProfile):
+                    cp = CurveEx()
+                    cp.ParseFromString(r_mod.read_bytes(prof_path))
+                    self.assertAlmostEqual(cp.points[0].value, 1.0, places=2, msg=f"{cname}: {prof_path} must start at 1.0")
+                    self.assertAlmostEqual(min(p.value for p in cp.points), 0.0, places=2)
+                    self.assertAlmostEqual(cp.points[-1].value, 1.0, places=2, msg=f"{cname}: {prof_path} must end at 1.0")
+
+                # 5. autoBlipProfile MUST be in milliseconds (>= 50 ms)
+                ab = CurveEx()
+                ab.ParseFromString(r_mod.read_bytes(cd.gearbox.autoblip.profile))
+                self.assertGreaterEqual(ab.points[-1].t, 50.0, f"{cname}: autoBlipProfile must use milliseconds")
+
+                # 6. Steering ratio sign MUST match front tie-rod z position (prevents inverted steering!)
+                sf = cd.suspensions.suspension_geometry_front
+                fz = (sf.strut.carSteer.z + sf.strut.tyreSteer.z) if sf.HasField("strut") else (sf.dW_data.carSteer.z + sf.dW_data.tyreSteer.z)
+                if fz < -1e-4:
+                    self.assertLess(cd.controls.steerRatio, 0.0, f"{cname}: rear-steer rack requires negative steerRatio")
+                elif fz > 1e-4:
+                    self.assertGreater(cd.controls.steerRatio, 0.0, f"{cname}: front-steer rack requires positive steerRatio")
+                self.assertAlmostEqual(setup.mechanical_balance.steer_ratio, cd.controls.steerRatio, places=3)
+
+                # 7. Drivetrain stiffness > 0, AWD uses FourWD (2) with centerDiff
+                self.assertGreater(drv.stiffness, 100.0)
+                if cname in ("ks_nissan_gtr", "ks_audi_sport_quattro"):
+                    self.assertEqual(drv.tractionType, 2, f"{cname}: AWD car must use mechanical FourWD (2)")
+                    self.assertGreater(drv.FourWD_differentials.centerDiff.front_share, 0.05)
+
+                # 8. ai_setup and wet_setup populated & present
+                self.assertEqual(cd.ai_setup, cd.stock_setup)
+                self.assertEqual(cd.wet_setup, cd.stock_setup)
+
+                # 9. EVERY emitted FMOD event must exist in official content.kspkg .actor files!
+                invalid_events = [ev.event for ev in actor.car.audio_events if ev.event not in official_fmod_events]
+                self.assertEqual(invalid_events, [], f"{cname}: invalid FMOD events: {invalid_events}")
+
+    def test_driver_ik_fk_matches_official_rig(self):
+        """Verify analytical 2-bone driver IK places Left/Right PALMS (not wrists!) dead-on the steering rim."""
+        import math
+        import numpy as np
+        from ac2evo.driver_anim import PALM_GRIP_LOCAL_L, PALM_GRIP_LOCAL_R, build_driver_animations
+
+        env = detect_environment()
+        if not (env.sdk_kspkg and env.sdk_kspkg.is_file()):
+            self.skipTest("AC EVO SDK sdk.kspkg required")
+        get_message_class("MeshData", env.sdk_editor_exe or env.evo_game_exe)
+        MeshData = get_message_class("MeshData")
+        AnimData = get_message_class("AnimationData")
+
+        r_sdk = KsPkgReader(env.sdk_kspkg)
+        dm = MeshData()
+        dm.ParseFromString(r_sdk.read_bytes(r"content\characters\8_modding_sample\driver_dummy_full_test.mesh"))
+        parent_of = {b.name: b.parent for b in dm.lods[0].bones}
+        rest_mat = {
+            b.name: np.array([
+                [b.transform.m00, b.transform.m01, b.transform.m02, b.transform.m03],
+                [b.transform.m10, b.transform.m11, b.transform.m12, b.transform.m13],
+                [b.transform.m20, b.transform.m21, b.transform.m22, b.transform.m23],
+                [b.transform.m30, b.transform.m31, b.transform.m32, b.transform.m33],
+            ], dtype=np.float64)
+            for b in dm.lods[0].bones
+        }
+
+        def _parse_anim(raw: bytes):
+            a = AnimData()
+            a.ParseFromString(raw)
+            return {
+                tr.bone: [np.array([
+                    [f.m00, f.m01, f.m02, f.m03],
+                    [f.m10, f.m11, f.m12, f.m13],
+                    [f.m20, f.m21, f.m22, f.m23],
+                    [f.m30, f.m31, f.m32, f.m33],
+                ], dtype=np.float64) for f in tr.frames]
+                for tr in a.takes[0].tracks
+            }
+
+        def _fk(bname: str, base_d, steer_d, fi: int):
+            chain = []
+            cur = bname
+            while cur:
+                chain.append(cur)
+                cur = parent_of.get(cur, "")
+            w = np.eye(4, dtype=np.float64)
+            for bn in reversed(chain):
+                loc = steer_d[bn][fi] if bn in steer_d else (base_d[bn][0] if bn in base_d else rest_mat[bn])
+                w = loc @ w
+            return w
+
+        # Simulate a steering node whose shaft origin (z=0.665) is 6cm forward of actual grip rim plane (z=0.605)
+        steer_m = np.eye(4, dtype=np.float32)
+        steer_m[3, :3] = [0.145, 0.538, 0.665]
+        rim_center = (0.145, 0.538, 0.605)
+        radius = 0.115
+        base_b, steer_b = build_driver_animations(
+            (0.145, 0.87, -0.05), steer_m, radius, 450.0, steer_rim_center=rim_center
+        )
+        base_d = _parse_anim(base_b)
+        steer_d = _parse_anim(steer_b)
+        self.assertEqual(len(steer_d["LeftHand"]), 201)
+        self.assertEqual(len(steer_d["RightHand"]), 201)
+        # All 30 curled finger tracks (*1/*2/*3 + Thumb1..3) must be present for natural grip!
+        for bn in ("LeftHandMiddle1", "LeftHandMiddle2", "LeftHandThumb1", "RightHandIndex1", "RightHandThumb1"):
+            self.assertIn(bn, steer_d, f"Missing finger track {bn}")
+
+        for fi in (75, 90, 100, 110, 125):
+            ang = (fi - 100) * 3.6
+            rad = math.radians(ang)
+            wl = _fk("LeftHand", base_d, steer_d, fi)
+            wr = _fk("RightHand", base_d, steer_d, fi)
+            l_palm = (np.append(PALM_GRIP_LOCAL_L, 1.0) @ wl)[:3]
+            r_palm = (np.append(PALM_GRIP_LOCAL_R, 1.0) @ wr)[:3]
+            exp_l = np.array([rim_center[0] + radius * math.cos(rad), rim_center[1] + radius * math.sin(rad), rim_center[2]])
+            exp_r = np.array([rim_center[0] - radius * math.cos(rad), rim_center[1] - radius * math.sin(rad), rim_center[2]])
+            self.assertLess(float(np.linalg.norm(l_palm - exp_l)), 0.012, f"Left palm FK error at f{fi}")
+            self.assertLess(float(np.linalg.norm(r_palm - exp_r)), 0.012, f"Right palm FK error at f{fi}")
+            # Wrist MUST sit behind the rim plane (never pushing the palm forward past the steering wheel!)
+            self.assertLess(float(wl[3, 2]), rim_center[2] - 0.03, f"Left wrist too far forward at f{fi}")
+            self.assertLess(float(wr[3, 2]), rim_center[2] - 0.03, f"Right wrist too far forward at f{fi}")
+
+        # Verify turning direction: f125 (+90 deg right turn) lifts Left palm above Right palm; f75 (-90 deg) opposite
+        lp125 = (np.append(PALM_GRIP_LOCAL_L, 1.0) @ _fk("LeftHand", base_d, steer_d, 125))[:3]
+        rp125 = (np.append(PALM_GRIP_LOCAL_R, 1.0) @ _fk("RightHand", base_d, steer_d, 125))[:3]
+        lp75 = (np.append(PALM_GRIP_LOCAL_L, 1.0) @ _fk("LeftHand", base_d, steer_d, 75))[:3]
+        rp75 = (np.append(PALM_GRIP_LOCAL_R, 1.0) @ _fk("RightHand", base_d, steer_d, 75))[:3]
+        self.assertGreater(lp125[1], rp125[1] + 0.18)
+        self.assertLess(lp75[1], rp75[1] - 0.18)
+        # Verify hand orientation at center matches Kunos SF-25 / 296 GT3 (+Z forward knuckles, +X radial left)
+        wl0 = _fk("LeftHand", base_d, steer_d, 100)
+        wr0 = _fk("RightHand", base_d, steer_d, 100)
+        self.assertGreater(wl0[0, 2], 0.5)
+        self.assertGreater(wr0[0, 2], 0.5)
+        self.assertGreater(wl0[2, 0], 0.5)
+        self.assertGreater(wr0[2, 0], 0.5)
+
+    def test_cockpit_instruments_displays_glass_mirrors_and_hybrids(self):
+        """End-to-end verification of steering IK, analog needles, Coherent displays, glass/mirrors, ERS & DRS."""
+        import numpy as np
+
+        env = detect_environment()
+        if not (env.ac1_cars_dir and env.evo_content_kspkg and env.sdk_kspkg):
+            self.skipTest("Full AC1 + AC EVO + SDK environment required")
+
+        base_paths: Set[str] = set()
+        for pkg in (env.evo_content_kspkg, env.sdk_kspkg):
+            for e in KsPkgReader(pkg).list_entries():
+                base_paths.add(e.path.lower())
+
+        catalog = OfficialAssetCatalog(env)
+        ActorData = get_message_class("ActorData", env.sdk_editor_exe or env.evo_game_exe)
+        CarData = get_message_class("CarData")
+        MeshData = get_message_class("MeshData")
+        MaterialData = get_message_class("MaterialData")
+        AnalogSys = get_message_class("CarAnalogicSystemData")
+        AnimData = get_message_class("AnimationData")
+
+        targets = [
+            "ac_friends_ferrari_499p_lmh",
+            "srp_honda_s2000_legendary",
+            "wrc_ford_fiesta_2017",
+            "a3dr_ferrari_512tr_s1",
+            "ks_mclaren_p1",
+            "ks_porsche_919_hybrid_2016",
+            "acfl_f1_2024_ferrari",
+            "acfl_f1_2024_kick_sauber",
+        ]
+        present = [c for c in targets if (env.ac1_cars_dir / c).is_dir()]
+        self.assertTrue(present, "Expected target AC1 mods not found")
+
+        with tempfile.TemporaryDirectory() as td:
+            for cname in present:
+                res = convert_ac1_car_to_evo(
+                    env.ac1_cars_dir / cname,
+                    options=ConvertOptions(install_to_mods=False, output_dir=Path(td), max_texture_size=256, max_lods=1),
+                    env=env,
+                    catalog=catalog,
+                )
+                r_mod = KsPkgReader(res.kspkg_path)
+                mod_paths = {e.path.lower() for e in r_mod.list_entries()}
+                universe = base_paths | mod_paths
+                root = f"content\\cars\\{res.car_id}"
+
+                actor = ActorData(); actor.ParseFromString(r_mod.read_bytes(f"{root}\\{res.car_id}.actor"))
+                cd = CarData(); cd.ParseFromString(r_mod.read_bytes(f"{root}\\data\\CarData.car"))
+                analog = AnalogSys(); analog.ParseFromString(r_mod.read_bytes(actor.car.analogic_script))
+                int_mesh = MeshData(); int_mesh.ParseFromString(r_mod.read_bytes(actor.car.base_meshes.interior.mesh_path))
+                ext_mesh = MeshData(); ext_mesh.ParseFromString(r_mod.read_bytes(actor.car.base_meshes.body_mesh))
+
+                # 1. Zero dangling references across actor, CarData, materials
+                for msg_name, msg in (("actor", actor), ("CarData", cd)):
+                    for ref in _collect_string_paths(msg):
+                        self.assertIn(ref, universe, f"{cname} {msg_name} dangling ref: {ref}")
+
+                # 2. Driver steering animation bound (201 frames, PulseAndReverse)
+                self.assertEqual(len(actor.car.driver_animations.steering_animation.animations), 1, cname)
+                self.assertEqual(actor.car.driver_animations.steering_animation.play_type, 1, cname)
+                st_path = actor.car.driver_animations.steering_animation.animations[0].path
+                st_anim = AnimData(); st_anim.ParseFromString(r_mod.read_bytes(st_path))
+                self.assertEqual(len(st_anim.takes[0].tracks[0].frames), 201, cname)
+
+                # 3. Glass materials inherit Kunos EXT_WINDOWS / INT_WINDOWS with Reflectance=0.0, Metalness=1.0
+                for ent in r_mod.list_entries():
+                    if not ent.is_dir and ent.path.lower().endswith(".material"):
+                        mm = MaterialData(); mm.ParseFromString(r_mod.read_bytes(ent.path))
+                        if mm.baseMaterialPath:
+                            self.assertIn(mm.baseMaterialPath.lower(), universe, f"{cname} {ent.path} bad base")
+                        if mm.materialType in ("VehicleGlass", "VehicleWindow"):
+                            self.assertAlmostEqual(mm.variables["Reflectance"].asFloat, 0.0, places=3, msg=f"{cname} {ent.path}")
+                            self.assertAlmostEqual(mm.variables["Metalness"].asFloat, 1.0, places=3, msg=f"{cname} {ent.path}")
+                            self.assertIn("windows.material", mm.baseMaterialPath.lower())
+                        if Path(ent.path).name.lower() in ("mirror_0.material", "mirror_1.material", "mirror_2.material"):
+                            self.assertAlmostEqual(mm.variables["Base_Metalness"].asFloat, 1.0, places=3)
+                            self.assertAlmostEqual(mm.variables["Base_Roughness"].asFloat, 0.0, places=3)
+                            self.assertGreater(mm.variables["Base_Basecolor"].asVector4.x, 0.95)
+
+                int_bone_names = {b.name for b in int_mesh.lods[0].bones}
+                int_batch_names = {b.name for b in int_mesh.lods[0].batches}
+                ext_batch_names = {b.name for b in ext_mesh.lods[0].batches}
+
+                # 4. Car-specific checks matching user's live test cars
+                if cname == "ac_friends_ferrari_499p_lmh":
+                    # Digital display bound + normalized UVs + MIRROR_0/1/2 + Hybrid ERS
+                    self.assertEqual(len(actor.car.displays), 1)
+                    self.assertEqual(actor.car.dash_in_hud, 0)
+                    self.assertIn("INT_DISPLAY", int_batch_names)
+                    self.assertIn("MIRROR_0", int_batch_names)
+                    self.assertIn("MIRROR_1", ext_batch_names)
+                    self.assertIn("MIRROR_2", ext_batch_names)
+                    self.assertTrue(cd.ers.hasButtonOverride)
+                    self.assertGreater(cd.ers.batteryChargeKj, 1000.0)
+                    self.assertGreaterEqual(len(cd.ers.powerControllersRear), 1)
+                    self.assertGreaterEqual(len(cd.performance_modes), 1)
+
+                elif cname == "srp_honda_s2000_legendary":
+                    # Analog turbo needle INT_Needle + RHD + tilted STEER_BASE + digital display
+                    self.assertEqual(actor.car.driving_side, 1)  # RHS
+                    self.assertIn("INT_Needle", int_bone_names)
+                    self.assertGreaterEqual(len(analog.turbo_pressure_bar), 1)
+                    self.assertEqual(analog.turbo_pressure_bar[0].bone_name, "INT_Needle")
+                    steer_b = next(b for b in int_mesh.lods[0].bones if b.name == "STEER_BASE")
+                    self.assertLess(steer_b.transform.m21, -0.15)  # Preserves real column tilt!
+                    self.assertEqual(len(actor.car.displays), 1)
+
+                elif cname == "wrc_ford_fiesta_2017":
+                    # Digital display UV normalization verified inside [0..1, 0..1]
+                    self.assertEqual(len(actor.car.displays), 1)
+                    self.assertIn("INT_DISPLAY", int_batch_names)
+                    uv_arr = np.array(int_mesh.lods[0].texcoords, dtype=np.float32).reshape(-1, 2)
+                    idx_arr = np.array(int_mesh.lods[0].indices, dtype=np.uint32)
+                    dbt = next(b for b in int_mesh.lods[0].batches if b.name == "INT_DISPLAY")
+                    duv = uv_arr[np.unique(idx_arr[dbt.startIndex:dbt.startIndex + dbt.indexCount])]
+                    self.assertGreaterEqual(float(duv.min()), -0.01)
+                    self.assertLessEqual(float(duv.max()), 1.01)
+
+                elif cname == "a3dr_ferrari_512tr_s1":
+                    # Vintage analog gauges preserved & bound!
+                    for bn in ("ARROW_RPM", "ARROW_SPEED", "ARROW_FUEL", "ARROW_TEMP"):
+                        self.assertIn(bn, int_bone_names, f"512TR missing needle bone {bn}")
+                    self.assertEqual(len(analog.rpm), 1)
+                    self.assertEqual(len(analog.speed_kmh), 1)
+                    self.assertEqual(len(analog.fuel_liters), 1)
+                    self.assertEqual(len(analog.water_temperature_c), 1)
+                    self.assertEqual(len(actor.car.displays), 0)  # Pure analog car
+
+                elif cname == "ks_mclaren_p1":
+                    self.assertTrue(cd.ers.hasButtonOverride)
+                    self.assertGreater(cd.ers.batteryChargeKj, 1000.0)
+                    self.assertTrue(cd.drs.ignore_zones)
+                    self.assertGreaterEqual(len(cd.drs.wing_connections), 1)
+
+                elif cname == "ks_porsche_919_hybrid_2016":
+                    self.assertTrue(cd.ers.hasButtonOverride)
+                    self.assertTrue(cd.ers.hasFrontMotors)
+                    self.assertTrue(bool(cd.ers.frontMotors.torqueLut))
+                    self.assertEqual(len(cd.ers.powerControllersFront), len(cd.ers.powerControllersRear))
+                    self.assertEqual(len(actor.car.displays), 1)
+
+                elif cname in ("acfl_f1_2024_ferrari", "acfl_f1_2024_kick_sauber"):
+                    RimMesh = get_message_class("RimMeshData")
+                    rm = RimMesh(); rm.ParseFromString(r_mod.read_bytes(f"{root}\\skins\\rim_1.rimmesh"))
+                    # 1. Official F1 dry slick tyres matched + zero rim/tyre detachment + valid 0.10.0 EXT_TYRE cache!
+                    self.assertIn("f12025_", res.front_tyre.lower())
+                    self.assertIn("f12025_", res.rear_tyre.lower())
+                    self.assertAlmostEqual(rm.nominal_offset_mm, 0.0, places=3)
+                    self.assertTrue(
+                        actor.car.base_meshes.tyre_fl.mesh_path.lower().endswith("_tyre_dummy.mesh"),
+                        f"{cname}: AC1 wide rim must stay welded with AC1 tyre and use invisible EXT_TYRE dummy",
+                    )
+                    dt_mesh = MeshData()
+                    dt_mesh.ParseFromString(r_mod.read_bytes(actor.car.base_meshes.tyre_fl.mesh_path))
+                    self.assertIn("EXT_TYRE", {b.name for b in dt_mesh.lods[0].batches})
+                    # 2. Reverse gear & ERS gear-gating verified!
+                    self.assertFalse(cd.gearbox.downshift_protection.lockN, f"{cname}: lockN must be False so 1->N->R works")
+                    self.assertGreaterEqual(abs(cd.gearbox.gears[0].ratio), cd.gearbox.gears[2].ratio, f"{cname}: R ratio too tall")
+                    self.assertTrue(cd.gearbox.has_dual_clutch)
+                    self.assertLessEqual(cd.clutch.autoclutch.min_rpms, cd.engine.minimum)
+                    self.assertTrue(cd.ers.hasButtonOverride)
+                    self.assertEqual(cd.ers.powerControllersRear[0].stages[-1].inputVar, 7, f"{cname}: ERS must end with Gear gate")
+                    self.assertEqual(cd.ers.powerControllersRear[0].stages[-1].combinatorMode, 2)
+                    # 3. DRS + display verified
+                    self.assertTrue(cd.drs.ignore_zones)
+                    self.assertGreaterEqual(len(cd.drs.wing_connections), 1)
+                    self.assertLessEqual(cd.drs.wing_connections[0].effect, 1.0)
+                    self.assertEqual(len(actor.car.displays), 1)
+                    css_txt = r_mod.read_bytes(f"{root}\\displays\\display.css").decode("utf-8", errors="ignore")
+                    self.assertNotIn("Consolas", css_txt)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -8,7 +8,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-VERSION = "0.12.0"
+VERSION = "0.13.0"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ICO_PATH = REPO_ROOT / "ac2evo" / "assets" / "ac2evo.ico"
 STUDIO_UI_DIR = REPO_ROOT / "ac2evo" / "studio_ui"
@@ -60,6 +60,7 @@ README_CN = f"""================================================================
 
 【已支持特性（v{VERSION}）】
 - 全新原创 ac2evo Studio 桌面工坊（Pit-Wall 遥测工程台风格，支持全窗口拖放 .kspkg / .json / AC1 车辆与赛道 .zip）
+- 实时 WebGL2 3D 展厅预览（v0.13.0 新增）：完全离线、无需额外插件，同时支持预览已安装 AC EVO .kspkg 模组与本地未转换 AC1 .kn5 原车；支持 360° 轨道视角与 6 档机位、转台自转、轮毂旋转与前轮转向检查、真实 VehicleLight 车灯开关、拓扑线框叠加、3 种棚拍环境光与材质高亮检查
 - AC1 → AC EVO 赛道转换器：支持多布局 AC1 赛道、空间网格分块、surfaces.ini 路面物理碰撞体、发车格/维修区/计时门、fast_lane.ai & pit_lane.ai 样条、SVG 赛道图及非破坏性注册表打包
 - 动力与底盘工坊：直接读取已安装车辆 .kspkg，实时双曲线马力机（马力/扭矩/原厂虚线对比），支持动力倍率、红线、涡轮增压、驱动形式、主减速比、车重、刹车、弹簧、倾角、空力、351 套官方轮胎与 81 套官方声浪更换，支持独立变体克隆与一键还原原厂备份
 - 涂装与 PBR 材质实验室：实时光学球体预览，支持调校车漆色调、粗糙度、金属度、清漆层，并可拖入 PNG/JPG/DDS 直接替换车身涂装与缩略图

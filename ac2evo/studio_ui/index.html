@@ -17,7 +17,7 @@
           <circle cx="18.5" cy="16.5" r="1.4" fill="#F5A623"/>
         </svg>
         <span class="brand-name">ac2evo Studio</span>
-        <span id="version-badge" class="mono-tag">v0.12.0</span>
+        <span id="version-badge" class="mono-tag">v0.13.0</span>
       </div>
 
       <div class="probe-strip" role="status" aria-label="本机运行环境探针">
@@ -63,6 +63,10 @@
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="7" height="7" rx="1"/><rect x="14" y="4" width="7" height="7" rx="1"/><rect x="3" y="13" width="7" height="7" rx="1"/><rect x="14" y="13" width="7" height="7" rx="1"/></svg>
             <span class="rail-label">Mod 车库</span>
             <span id="cnt-installed-mods" class="rail-count num">--</span>
+          </button>
+          <button class="rail-btn" data-view="showroom" type="button">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5"/><path d="M12 12v9"/><path d="M12 12L4 7.5"/></svg>
+            <span class="rail-label">3D 展厅</span>
           </button>
           <button class="rail-btn" data-view="tuning" type="button">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18h18"/><path d="M5 14l4-5 4 3 6-7"/></svg>
@@ -124,7 +128,10 @@
                 </div>
                 <div class="preview-meta-bar">
                   <span id="car-detail-name" class="preview-title">未选择车辆</span>
-                  <span id="car-detail-tags" class="mono-dim num"></span>
+                  <div class="btn-row-tight">
+                    <span id="car-detail-tags" class="mono-dim num"></span>
+                    <button id="btn-car-preview-3d" class="btn btn-xs hidden" type="button">3D 预览</button>
+                  </div>
                 </div>
               </div>
 
@@ -292,6 +299,96 @@
           <div id="lib-grid" class="mod-grid"></div>
         </section>
 
+        <!-- ================= VIEW 3B: REAL-TIME 3D SHOWROOM ================= -->
+        <section id="view-showroom" class="view-pane" aria-label="3D 实时展厅">
+          <aside class="asset-column showroom-sidebar">
+            <div class="col-header">
+              <h2>3D 展厅车辆</h2>
+              <button id="btn-sr-reload" class="btn btn-xs" type="button" title="从磁盘重新读取模型与最新涂装">重载</button>
+            </div>
+            <div class="sr-source-tabs">
+              <div class="segmented" role="tablist" style="width:100%;">
+                <button class="seg-btn sr-src-btn is-active" data-sr-source="evo" type="button" style="flex:1;">已装 EVO Mod</button>
+                <button class="seg-btn sr-src-btn" data-sr-source="ac1" type="button" style="flex:1;">AC1 本地车库</button>
+              </div>
+            </div>
+            <div class="search-wrap">
+              <input id="sr-search" class="field-input" type="search" placeholder="筛选车名 / 品牌 / ID..." autocomplete="off">
+            </div>
+            <div id="sr-car-list" class="asset-list" role="listbox"></div>
+            <div class="col-footer">
+              <span id="sr-list-count" class="muted num">0 辆可预览</span>
+              <span class="mono-dim">拖拽旋转 · 滚轮缩放</span>
+            </div>
+          </aside>
+
+          <div class="showroom-stage">
+            <div class="showroom-viewport">
+              <canvas id="showroom-canvas" class="showroom-canvas"></canvas>
+
+              <!-- Loading / Empty Overlay -->
+              <div id="sr-status-overlay" class="sr-status-overlay">
+                <span id="sr-status-text">在左侧选择任意已装 EVO Mod 或 AC1 车辆，实时加载 3D 展厅模型</span>
+              </div>
+
+              <!-- Top-Left Pit-Wall Telemetry HUD -->
+              <div id="sr-hud-top" class="sr-hud-top hidden">
+                <div class="sr-hud-title-row">
+                  <span id="sr-car-title" class="sr-car-title">--</span>
+                  <span id="sr-source-pill" class="micro-badge sfx">EVO</span>
+                  <span id="sr-fps-pill" class="mono-tag num">-- FPS</span>
+                </div>
+                <div id="sr-car-telemetry" class="sr-hud-telemetry num">--</div>
+              </div>
+
+              <!-- Top-Right Camera Presets -->
+              <div class="sr-cam-bar" role="group" aria-label="展厅机位">
+                <button class="sr-pill is-active" data-sr-cam="hero" type="button">3/4 展厅</button>
+                <button class="sr-pill" data-sr-cam="side" type="button">正侧</button>
+                <button class="sr-pill" data-sr-cam="front" type="button">车头</button>
+                <button class="sr-pill" data-sr-cam="rear" type="button">车尾</button>
+                <button class="sr-pill" data-sr-cam="top" type="button">俯视</button>
+                <button class="sr-pill" data-sr-cam="cockpit" type="button">座舱</button>
+              </div>
+            </div>
+
+            <!-- Bottom Pit-Wall Engineering Control Dock -->
+            <div class="showroom-dock">
+              <div class="sr-dock-row">
+                <div class="sr-dock-group">
+                  <button id="sr-btn-spin" class="sr-toggle is-active" type="button">转台自转</button>
+                  <button id="sr-btn-wheel" class="sr-toggle" type="button">轮毂旋转</button>
+                  <button id="sr-btn-lights" class="sr-toggle is-active" type="button">车灯开关</button>
+                  <button id="sr-btn-wire" class="sr-toggle" type="button">线框检查</button>
+                  <button id="sr-btn-interior" class="sr-toggle is-active" type="button">座舱内饰</button>
+                </div>
+
+                <div class="sr-dock-slider">
+                  <span class="muted">前轮转向</span>
+                  <input id="sr-steer-range" type="range" min="-32" max="32" step="1" value="0">
+                  <span id="sr-steer-val" class="num mono-dim" style="width:36px;text-align:right;">0°</span>
+                </div>
+
+                <div class="sr-dock-group">
+                  <select id="sr-env-select" class="field-select sr-env-select" aria-label="展厅光照环境">
+                    <option value="0" selected>暗棚影室光</option>
+                    <option value="1">维修区暖光</option>
+                    <option value="2">正午日光场</option>
+                  </select>
+                  <button id="sr-btn-jump-tune" class="btn btn-xs" type="button" disabled>动力工坊</button>
+                  <button id="sr-btn-jump-livery" class="btn btn-xs" type="button" disabled>涂装材质</button>
+                  <button id="sr-btn-jump-convert" class="btn btn-primary btn-xs hidden" type="button">转入一键转换</button>
+                </div>
+              </div>
+
+              <div class="sr-mat-strip">
+                <span class="sr-mat-strip-label">材质高亮检查</span>
+                <div id="sr-mat-chips" class="sr-mat-chips"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <!-- ================= VIEW 4: WORKSHOP TUNING & DYNO ================= -->
         <section id="view-tuning" class="view-pane" aria-label="动力与底盘工坊">
           <aside class="asset-column">
@@ -312,6 +409,7 @@
                 <div id="tune-car-sub" class="mono-dim num">点击左侧任意车辆加载实时马力机曲线与完整物理参数</div>
               </div>
               <div class="btn-row-tight">
+                <button id="btn-tune-showroom" class="btn btn-sm" type="button" disabled>3D 展厅</button>
                 <button id="btn-tune-clone" class="btn btn-sm" type="button" disabled>克隆变体</button>
                 <button id="btn-tune-restore" class="btn btn-sm" type="button" disabled>恢复原厂备份</button>
                 <button id="btn-tune-save" class="btn btn-primary btn-sm" type="button" disabled>写入 .kspkg 保存调校</button>
@@ -467,6 +565,7 @@
                 <div id="liv-car-sub" class="mono-dim num">选择车辆与材质，调节金属/粗糙度/清漆或直接拖入自定义涂装贴图</div>
               </div>
               <div class="btn-row-tight">
+                <button id="btn-liv-showroom" class="btn btn-sm" type="button" disabled>3D 展厅预览</button>
                 <button id="btn-liv-restore" class="btn btn-sm" type="button" disabled>恢复原厂备份</button>
                 <button id="btn-liv-apply" class="btn btn-primary btn-sm" type="button" disabled>应用材质与涂装到 .kspkg</button>
               </div>
@@ -578,6 +677,7 @@
   <!-- Toast feedback bar -->
   <div id="toast-rack" class="toast-rack" aria-live="polite"></div>
 
+  <script src="/showroom3d.js"></script>
   <script src="/studio.js"></script>
 </body>
 </html>

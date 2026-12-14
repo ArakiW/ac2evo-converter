@@ -24,6 +24,13 @@ from . import __version__
 from .ac1_reader import EncryptedModError, parse_ini
 from .car_assembler import ConvertOptions, convert_ac1_car_to_evo
 from .sdk_bridge import AceEnvironment, OfficialAssetCatalog, detect_environment, launch_sdk_editor
+from .showroom import (
+    ShowroomCache,
+    ShowroomScene,
+    build_ac1_car_showroom,
+    build_evo_car_showroom,
+    get_showroom_texture_png,
+)
 from .track_converter import (
     TrackConvertOptions,
     convert_ac1_track_to_evo,
@@ -79,8 +86,20 @@ class StudioState:
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._job_order: List[str] = []
         self._jobs_lock = threading.Lock()
+        self.showroom_cache = ShowroomCache(max_scenes=4)
         self.initial_sources: List[str] = [str(p) for p in (initial_sources or []) if Path(p).exists()]
         self.last_heartbeat = time.monotonic()
+
+    def get_showroom_scene(self, source: str, item_id: str, force: bool = False) -> ShowroomScene:
+        src = "ac1" if source == "ac1" else "evo"
+        key = f"{src}:{item_id}"
+        if not force:
+            cached = self.showroom_cache.get(key)
+            if cached is not None:
+                return cached
+        sc = build_ac1_car_showroom(item_id, self.env) if src == "ac1" else build_evo_car_showroom(item_id, self.env)
+        self.showroom_cache.put(sc)
+        return sc
 
     def get_catalog(self) -> OfficialAssetCatalog:
         with self._catalog_lock:
@@ -430,6 +449,42 @@ def _make_handler(state: StudioState, static_dir: Path):
                     self._send_json(inspect_car_workshop(mid, state.env))
                     return
 
+                if path == "/api/showroom/manifest":
+                    src = qs.get("source", ["evo"])[0]
+                    item_id = qs.get("id", [""])[0]
+                    force = qs.get("force", [""])[0] == "1"
+                    if not item_id:
+                        self._send_json({"error": "Missing id"}, status=400)
+                        return
+                    try:
+                        sc = state.get_showroom_scene(src, item_id, force=force)
+                        self._send_json(sc.manifest)
+                    except EncryptedModError as exc:
+                        self._send_json({"error": f"加密 KN5 模组不支持预览：{exc}"}, status=422)
+                    return
+
+                if path == "/api/showroom/mesh.bin":
+                    src = qs.get("source", ["evo"])[0]
+                    item_id = qs.get("id", [""])[0]
+                    if not item_id:
+                        self.send_error(HTTPStatus.BAD_REQUEST)
+                        return
+                    sc = state.get_showroom_scene(src, item_id, force=False)
+                    self._send_bytes(sc.mesh_blob, "application/octet-stream", cache="private, max-age=120")
+                    return
+
+                if path == "/api/showroom/tex":
+                    src = qs.get("source", ["evo"])[0]
+                    item_id = qs.get("id", [""])[0]
+                    idx = int(qs.get("idx", ["-1"])[0])
+                    sc = state.get_showroom_scene(src, item_id, force=False)
+                    png = get_showroom_texture_png(sc, idx, state.env)
+                    if png:
+                        self._send_bytes(png, "image/png", cache="public, max-age=300")
+                    else:
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+
                 if path == "/api/jobs":
                     self._send_json({"jobs": state.get_jobs_snapshot()})
                     return
@@ -461,6 +516,7 @@ def _make_handler(state: StudioState, static_dir: Path):
                     mid = str(body["id"])
                     res = delete_installed_mod(mid, state.env)
                     state.invalidate_thumb(mid)
+                    state.showroom_cache.invalidate(mid)
                     self._send_json(res)
                     return
 
@@ -468,6 +524,7 @@ def _make_handler(state: StudioState, static_dir: Path):
                     mid = str(body["id"])
                     ok = restore_mod_backup(mid, state.env)
                     state.invalidate_thumb(mid)
+                    state.showroom_cache.invalidate(mid)
                     self._send_json({"id": mid, "restored": ok})
                     return
 
@@ -510,6 +567,7 @@ def _make_handler(state: StudioState, static_dir: Path):
                     )
                     if body.get("update_thumbnail"):
                         state.invalidate_thumb(mid)
+                    state.showroom_cache.invalidate(mid)
                     self._send_json(updated)
                     return
 

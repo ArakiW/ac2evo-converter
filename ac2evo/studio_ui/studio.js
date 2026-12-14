@@ -26,6 +26,12 @@
     pendingLiveryName: "",
     pollingJobId: null,
     thumbBust: Date.now(),
+    srSource: "evo",
+    srActiveId: null,
+    srActiveSource: null,
+    srManifest: null,
+    srEngine: null,
+    primarySelectedAc1Car: null,
   };
 
   async function api(url, opts = {}) {
@@ -54,7 +60,28 @@
     }
     $$(".rail-btn").forEach((b) => b.classList.toggle("is-active", b.dataset.view === name));
     $$(".view-pane").forEach((p) => p.classList.toggle("is-active", p.id === `view-${name}`));
+    if (name !== "showroom" && state.srEngine) {
+      state.srEngine.stop();
+    }
     if (name === "library") refreshInstalledMods();
+    if (name === "showroom") {
+      ensureShowroomEngine();
+      renderShowroomList();
+      if (state.srEngine) {
+        state.srEngine.resize();
+        state.srEngine.start();
+      }
+      if (!state.srActiveId) {
+        const firstCar = state.installedMods.find((m) => m.kind === "car" && m.enabled);
+        if (firstCar) loadShowroomCar("evo", firstCar.id);
+        else if (state.ac1Cars.length) {
+          state.srSource = "ac1";
+          $$(".sr-src-btn").forEach((x) => x.classList.toggle("is-active", x.dataset.srSource === "ac1"));
+          renderShowroomList();
+          loadShowroomCar("ac1", state.ac1Cars[0].id);
+        }
+      }
+    }
     if (name === "tuning") {
       renderTuneCarList();
       if (state.activeTuneData) {
@@ -219,10 +246,12 @@
     const skinSel = $("#opt-car-skin");
 
     if (count === 0) {
+      state.primarySelectedAc1Car = null;
       $("#car-preview-img").classList.add("hidden");
       $("#car-preview-empty").classList.remove("hidden");
       $("#car-detail-name").textContent = "未选择车辆";
       $("#car-detail-tags").textContent = "";
+      $("#btn-car-preview-3d").classList.add("hidden");
       skinSel.innerHTML = '<option value="">自动默认涂装</option>';
       return;
     }
@@ -230,9 +259,11 @@
     const firstPath = Array.from(state.selectedCarPaths)[0];
     const car = primaryCar || [...state.externalCars, ...state.ac1Cars].find((c) => c.path === firstPath);
     if (!car) return;
+    state.primarySelectedAc1Car = car;
 
     $("#car-detail-name").textContent = count > 1 ? `已批量选中 ${count} 辆车（首辆：${car.name}）` : car.name;
     $("#car-detail-tags").textContent = `${car.brand || car.id}${car.has_native_sfx ? " · AC1 原生声浪" : ""}`;
+    $("#btn-car-preview-3d").classList.toggle("hidden", !car.path || car.path.toLowerCase().endsWith(".zip"));
 
     skinSel.innerHTML = '<option value="">自动默认涂装</option>';
     (car.skins || []).forEach((s) => {
@@ -617,7 +648,7 @@
           </div>
           <div class="mod-actions">
             <button class="btn btn-xs act-toggle" type="button">${m.enabled ? "停用" : "启用"}</button>
-            ${m.kind === "car" && m.enabled ? '<button class="btn btn-xs act-tune" type="button">动力调校</button><button class="btn btn-xs act-livery" type="button">涂装材质</button>' : ""}
+            ${m.kind === "car" && m.enabled ? '<button class="btn btn-xs act-showroom" type="button">3D 展厅</button><button class="btn btn-xs act-tune" type="button">动力调校</button><button class="btn btn-xs act-livery" type="button">涂装材质</button>' : ""}
             ${m.has_backup && m.enabled ? '<button class="btn btn-xs act-restore" type="button">还原备份</button>' : ""}
             <button class="btn btn-xs btn-danger act-del" type="button">删除</button>
           </div>
@@ -632,6 +663,10 @@
         } catch (err) { toast(err.message, "err"); }
       });
 
+      const srBtn = card.querySelector(".act-showroom");
+      if (srBtn) {
+        srBtn.addEventListener("click", () => openInShowroom("evo", m.id));
+      }
       const tuneBtn = card.querySelector(".act-tune");
       if (tuneBtn) {
         tuneBtn.addEventListener("click", () => {
@@ -670,10 +705,10 @@
     grid.appendChild(frag);
   }
 
-  $$(".seg-btn").forEach((b) =>
+  $$("#view-library .seg-btn").forEach((b) =>
     b.addEventListener("click", () => {
       state.libFilter = b.dataset.libFilter;
-      $$(".seg-btn").forEach((x) => x.classList.toggle("is-active", x === b));
+      $$("#view-library .seg-btn").forEach((x) => x.classList.toggle("is-active", x === b));
       renderModLibrary();
     })
   );
@@ -737,6 +772,7 @@
       $("#in-tyre-rear").value = p.rear_tyre || "";
       $("#in-audio-swap").value = "";
 
+      $("#btn-tune-showroom").disabled = false;
       $("#btn-tune-save").disabled = false;
       $("#btn-tune-clone").disabled = false;
       $("#btn-tune-restore").disabled = !data.has_backup;
@@ -997,6 +1033,7 @@
       state.activeLivData = data;
       $("#liv-car-title").textContent = `${data.display_name} · 涂装与材质`;
       $("#liv-car-sub").textContent = `共 ${data.materials.length} 个 AC EVO PBR 材质`;
+      $("#btn-liv-showroom").disabled = false;
       $("#btn-liv-restore").disabled = !data.has_backup;
       const thumb = $("#liv-car-thumb");
       thumb.src = `/api/mods/thumb/${encodeURIComponent(modId)}?t=${Date.now()}`;
@@ -1286,6 +1323,231 @@
         toast(`处理拖放文件 ${file.name} 失败: ${err.message}`, "err");
       }
     }
+  });
+
+  /* ==================== VIEW 3B: REAL-TIME 3D SHOWROOM ==================== */
+  function ensureShowroomEngine() {
+    if (state.srEngine || typeof window.Ac2EvoShowroom3D !== "function") return;
+    try {
+      state.srEngine = new window.Ac2EvoShowroom3D($("#showroom-canvas"), {
+        onFps: (fps) => {
+          const el = $("#sr-fps-pill");
+          if (el) el.textContent = `${fps} FPS`;
+        },
+      });
+    } catch (err) {
+      $("#sr-status-overlay").classList.remove("hidden");
+      $("#sr-status-text").textContent = `3D 展厅初始化失败：${err.message}`;
+    }
+  }
+
+  function renderShowroomList() {
+    const list = $("#sr-car-list");
+    if (!list) return;
+    const q = ($("#sr-search").value || "").trim().toLowerCase();
+    const isEvo = state.srSource === "evo";
+    const items = isEvo
+      ? state.installedMods
+          .filter((m) => m.kind === "car" && m.enabled)
+          .map((m) => ({ id: m.id, name: m.display_name, brand: m.brand || "EVO Mod", sub: `${m.size_mb} MB` }))
+      : state.ac1Cars.map((c) => ({ id: c.id, name: c.name, brand: c.brand || "AC1", sub: c.has_native_sfx ? "SFX" : "KN5" }));
+
+    const filtered = items.filter((it) => !q || it.id.toLowerCase().includes(q) || it.name.toLowerCase().includes(q) || it.brand.toLowerCase().includes(q));
+    list.innerHTML = "";
+    const frag = document.createDocumentFragment();
+    filtered.forEach((it) => {
+      const row = document.createElement("div");
+      const active = state.srActiveSource === state.srSource && state.srActiveId === it.id;
+      row.className = "asset-row" + (active ? " is-selected" : "");
+      row.innerHTML = `
+        <div class="asset-row-top">
+          <span class="asset-row-title">${escapeHtml(it.name)}</span>
+          <span class="micro-badge">${escapeHtml(it.sub)}</span>
+        </div>
+        <div class="asset-row-sub"><span>${escapeHtml(it.id)}</span><span>${escapeHtml(it.brand)}</span></div>
+      `;
+      row.addEventListener("click", () => loadShowroomCar(state.srSource, it.id));
+      frag.appendChild(row);
+    });
+    list.appendChild(frag);
+    $("#sr-list-count").textContent = `${filtered.length} 辆可预览`;
+  }
+
+  function openInShowroom(source, itemId, force = false) {
+    state.srSource = source === "ac1" ? "ac1" : "evo";
+    $$(".sr-src-btn").forEach((x) => x.classList.toggle("is-active", x.dataset.srSource === state.srSource));
+    switchView("showroom");
+    loadShowroomCar(state.srSource, itemId, force);
+  }
+
+  async function loadShowroomCar(source, itemId, force = false) {
+    ensureShowroomEngine();
+    if (!state.srEngine) return;
+    state.srActiveSource = source;
+    state.srActiveId = itemId;
+    renderShowroomList();
+
+    const ov = $("#sr-status-overlay");
+    const st = $("#sr-status-text");
+    ov.classList.remove("hidden");
+    st.textContent = `正在解析 3D 模型与 PBR 材质 (${itemId})...`;
+
+    try {
+      const q = `source=${encodeURIComponent(source)}&id=${encodeURIComponent(itemId)}`;
+      const manifest = await api(`/api/showroom/manifest?${q}${force ? "&force=1" : ""}`);
+      st.textContent = `正在传输几何缓冲 (${(manifest.stats.bin_bytes / (1024 * 1024)).toFixed(1)} MB · ${manifest.stats.tris.toLocaleString()} 三角面)...`;
+      const binRes = await fetch(`/api/showroom/mesh.bin?${q}`);
+      if (!binRes.ok) throw new Error(`模型缓冲读取失败 (HTTP ${binRes.status})`);
+      const buf = await binRes.arrayBuffer();
+
+      state.srManifest = manifest;
+      const bust = Date.now();
+      state.srEngine.loadScene(manifest, buf, (idx) => `/api/showroom/tex?${q}&idx=${idx}&t=${bust}`);
+      ov.classList.add("hidden");
+
+      // Update Pit-Wall Telemetry HUD
+      $("#sr-hud-top").classList.remove("hidden");
+      $("#sr-car-title").textContent = manifest.display_name;
+      const pill = $("#sr-source-pill");
+      pill.textContent = source === "evo" ? "AC EVO .KSPKG" : "AC1 .KN5 原车";
+      pill.className = "micro-badge " + (source === "evo" ? "sfx" : "lcd");
+      const m = manifest.stats;
+      const b = manifest.bounds;
+      $("#sr-car-telemetry").textContent =
+        `${m.tris.toLocaleString()} tris · ${m.verts.toLocaleString()} verts · ${m.materials} mats · ${m.textures} tex · 轴距 ${b.wheelbase_m.toFixed(2)}m · 轮距 ${b.track_m.toFixed(2)}m`;
+
+      // Context action buttons
+      $("#sr-btn-jump-tune").disabled = source !== "evo";
+      $("#sr-btn-jump-livery").disabled = source !== "evo";
+      $("#sr-btn-jump-tune").classList.toggle("hidden", source !== "evo");
+      $("#sr-btn-jump-livery").classList.toggle("hidden", source !== "evo");
+      $("#sr-btn-jump-convert").classList.toggle("hidden", source !== "ac1");
+
+      // Sync camera pill active state
+      $$(".sr-pill").forEach((p) => p.classList.toggle("is-active", p.dataset.srCam === "hero"));
+
+      // Render interactive material highlight chips
+      const chipBox = $("#sr-mat-chips");
+      chipBox.innerHTML = "";
+      manifest.materials.forEach((mat, idx) => {
+        const ch = document.createElement("button");
+        ch.type = "button";
+        ch.className = "sr-mat-chip";
+        const c = mat.color || [0.6, 0.6, 0.6];
+        const rgb = `rgb(${Math.round(c[0] * 255)},${Math.round(c[1] * 255)},${Math.round(c[2] * 255)})`;
+        const tag = mat.light_role ? " ★" : mat.alpha_mode === "blend" ? " ◇" : "";
+        ch.innerHTML = `<i class="sr-mat-dot" style="background:${rgb};"></i><span>${escapeHtml(mat.name)}${tag}</span>`;
+        ch.addEventListener("mouseenter", () => { if (state.srEngine) state.srEngine.highlightMatIdx = idx; });
+        ch.addEventListener("mouseleave", () => {
+          if (state.srEngine && !ch.classList.contains("is-active")) state.srEngine.highlightMatIdx = -1;
+        });
+        ch.addEventListener("click", () => {
+          const wasActive = ch.classList.contains("is-active");
+          $$(".sr-mat-chip").forEach((x) => x.classList.remove("is-active"));
+          if (wasActive) {
+            state.srEngine.highlightMatIdx = -1;
+          } else {
+            ch.classList.add("is-active");
+            state.srEngine.highlightMatIdx = idx;
+          }
+        });
+        chipBox.appendChild(ch);
+      });
+    } catch (err) {
+      ov.classList.remove("hidden");
+      st.textContent = `无法加载 3D 模型：${err.message}`;
+      toast(`3D 展厅加载失败: ${err.message}`, "err");
+    }
+  }
+
+  $$(".sr-src-btn").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.srSource = b.dataset.srSource;
+      $$(".sr-src-btn").forEach((x) => x.classList.toggle("is-active", x === b));
+      renderShowroomList();
+    })
+  );
+  $("#sr-search").addEventListener("input", renderShowroomList);
+  $("#btn-sr-reload").addEventListener("click", () => {
+    if (state.srActiveSource && state.srActiveId) {
+      loadShowroomCar(state.srActiveSource, state.srActiveId, true);
+    }
+  });
+  $$(".sr-pill").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      if (!state.srEngine) return;
+      $$(".sr-pill").forEach((x) => x.classList.toggle("is-active", x === btn));
+      state.srEngine.autoSpin = false;
+      $("#sr-btn-spin").classList.remove("is-active");
+      state.srEngine.setCameraPreset(btn.dataset.srCam);
+    })
+  );
+  $("#sr-btn-spin").addEventListener("click", (e) => {
+    if (!state.srEngine) return;
+    state.srEngine.autoSpin = !state.srEngine.autoSpin;
+    e.currentTarget.classList.toggle("is-active", state.srEngine.autoSpin);
+  });
+  $("#sr-btn-wheel").addEventListener("click", (e) => {
+    if (!state.srEngine) return;
+    state.srEngine.wheelSpin = !state.srEngine.wheelSpin;
+    e.currentTarget.classList.toggle("is-active", state.srEngine.wheelSpin);
+  });
+  $("#sr-btn-lights").addEventListener("click", (e) => {
+    if (!state.srEngine) return;
+    state.srEngine.lightsOn = !state.srEngine.lightsOn;
+    e.currentTarget.classList.toggle("is-active", state.srEngine.lightsOn);
+  });
+  $("#sr-btn-wire").addEventListener("click", (e) => {
+    if (!state.srEngine) return;
+    state.srEngine.wireframe = !state.srEngine.wireframe;
+    e.currentTarget.classList.toggle("is-active", state.srEngine.wireframe);
+  });
+  $("#sr-btn-interior").addEventListener("click", (e) => {
+    if (!state.srEngine) return;
+    state.srEngine.showInterior = !state.srEngine.showInterior;
+    e.currentTarget.classList.toggle("is-active", state.srEngine.showInterior);
+  });
+  $("#sr-steer-range").addEventListener("input", (e) => {
+    const deg = Number(e.target.value || 0);
+    $("#sr-steer-val").textContent = `${deg > 0 ? "+" : ""}${deg}°`;
+    if (state.srEngine) state.srEngine.steerDeg = deg;
+  });
+  $("#sr-env-select").addEventListener("change", (e) => {
+    if (state.srEngine) state.srEngine.envMode = Number(e.target.value || 0);
+  });
+  $("#sr-btn-jump-tune").addEventListener("click", () => {
+    if (state.srActiveSource === "evo" && state.srActiveId) {
+      switchView("tuning");
+      loadCarForTuning(state.srActiveId);
+    }
+  });
+  $("#sr-btn-jump-livery").addEventListener("click", () => {
+    if (state.srActiveSource === "evo" && state.srActiveId) {
+      switchView("livery");
+      loadCarForLivery(state.srActiveId);
+    }
+  });
+  $("#sr-btn-jump-convert").addEventListener("click", () => {
+    if (state.srActiveSource === "ac1" && state.srActiveId) {
+      const car = state.ac1Cars.find((c) => c.id === state.srActiveId);
+      if (car) {
+        state.selectedCarPaths.clear();
+        state.selectedCarPaths.add(car.path);
+        renderAc1CarList();
+        updateCarSelectionUI(car);
+        switchView("cars");
+      }
+    }
+  });
+  $("#btn-car-preview-3d").addEventListener("click", () => {
+    const c = state.primarySelectedAc1Car;
+    if (c && c.path) openInShowroom("ac1", c.id || c.path);
+  });
+  $("#btn-tune-showroom").addEventListener("click", () => {
+    if (state.activeTuneModId) openInShowroom("evo", state.activeTuneModId);
+  });
+  $("#btn-liv-showroom").addEventListener("click", () => {
+    if (state.activeLivModId) openInShowroom("evo", state.activeLivModId, true);
   });
 
   /* ==================== TOPBAR OS ACTIONS ==================== */

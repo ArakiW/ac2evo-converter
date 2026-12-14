@@ -1143,6 +1143,61 @@ class TestAc2EvoCore(unittest.TestCase):
             self.assertAlmostEqual(restored["physics"]["peak_hp"], base_hp, places=1)
             self.assertAlmostEqual(restored["physics"]["total_mass_kg"], base_mass, places=1)
 
+    def test_showroom_scene_extraction_evo_and_ac1(self):
+        """Verify real-time 3D Showroom binary mesh + PBR material + PNG texture extraction for both EVO .kspkg and AC1 .kn5."""
+        import dataclasses
+        from ac2evo.showroom import (
+            build_ac1_car_showroom,
+            build_evo_car_showroom,
+            get_showroom_texture_png,
+        )
+
+        env = detect_environment()
+        if not (env.ac1_cars_dir and (env.sdk_editor_exe or env.evo_game_exe)):
+            self.skipTest("AC1 & AC EVO installations required")
+        src = env.ac1_cars_dir / "ks_pagani_huayra_bc"
+        if not src.is_dir():
+            self.skipTest("ks_pagani_huayra_bc not found")
+
+        # 1. Direct AC1 .kn5 pre-conversion showroom extraction
+        sc_ac1 = build_ac1_car_showroom("ks_pagani_huayra_bc", env)
+        self.assertGreater(sc_ac1.manifest["stats"]["tris"], 50000)
+        self.assertGreater(sc_ac1.manifest["stats"]["textures"], 10)
+        self.assertGreater(len(sc_ac1.mesh_blob), 1_000_000)
+        ac1_png = get_showroom_texture_png(sc_ac1, 0, env)
+        self.assertIsNotNone(ac1_png)
+        self.assertTrue(ac1_png.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        # 2. Converted AC EVO .kspkg showroom extraction (body + interior + 4 wheel hubs + VehicleLight)
+        get_message_class("MeshData", env.sdk_editor_exe or env.evo_game_exe)
+        catalog = OfficialAssetCatalog(env)
+        with tempfile.TemporaryDirectory() as td:
+            test_env = dataclasses.replace(env, mods_dir=Path(td))
+            res = convert_ac1_car_to_evo(
+                src,
+                options=ConvertOptions(
+                    install_to_mods=True,
+                    output_dir=Path(td),
+                    max_texture_size=512,
+                    max_lods=1,
+                    audio_mode="native",
+                ),
+                env=test_env,
+                catalog=catalog,
+            )
+            sc_evo = build_evo_car_showroom(res.car_id, test_env)
+            parts = {m["part"] for m in sc_evo.manifest["meshes"]}
+            self.assertIn("exterior", parts)
+            self.assertIn("wheel_lf", parts)
+            self.assertIn("wheel_rf", parts)
+            self.assertIn("wheel_lr", parts)
+            self.assertIn("wheel_rr", parts)
+            self.assertGreater(sc_evo.manifest["stats"]["light_materials"], 0)
+            self.assertGreater(sc_evo.manifest["bounds"]["wheelbase_m"], 2.0)
+            evo_png = get_showroom_texture_png(sc_evo, 0, test_env)
+            self.assertIsNotNone(evo_png)
+            self.assertTrue(evo_png.startswith(b"\x89PNG\r\n\x1a\n"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

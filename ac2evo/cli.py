@@ -194,14 +194,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="command")
 
-    # studio (default Pit-Wall Telemetry desktop workbench)
-    ps = sub.add_parser("studio", help="Launch ac2evo Studio desktop workbench (Cars, Tracks, Library, Dyno, Livery)")
+    # studio (default pure native Qt 6 + OpenGL 3.3 desktop workbench)
+    ps = sub.add_parser("studio", help="Launch pure native Qt 6 + OpenGL 3.3 ac2evo Studio desktop workbench")
     ps.add_argument("sources", nargs="*", help="Optional AC1 car/track folder(s) or .zip archive(s)")
-    ps.add_argument("--port", type=int, default=0, help="Local port (0 = ephemeral)")
-    ps.add_argument("--no-window", action="store_true", help="Serve HTTP only without opening Edge app window")
+    ps.add_argument("--legacy-tk", action="store_true", help="Use legacy Tkinter desktop window")
 
     # gui
-    pg = sub.add_parser("gui", help="Launch ac2evo Studio (or classic Tkinter GUI with --legacy-tk)")
+    pg = sub.add_parser("gui", help="Launch pure native ac2evo Studio (or classic Tkinter GUI with --legacy-tk)")
     pg.add_argument("sources", nargs="*", help="Optional AC1 car folder(s) or .zip archive(s) to pre-select")
     pg.add_argument("--legacy-tk", action="store_true", help="Use legacy Tkinter desktop window")
 
@@ -257,12 +256,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             from .gui import launch_gui
             launch_gui(initial_sources=init_paths or None)
             return 0
-        from .studio_server import launch_studio
-        return launch_studio(
-            initial_sources=init_paths or None,
-            port=int(getattr(args, "port", 0) or 0),
-            open_window=not bool(getattr(args, "no_window", False)),
-        )
+        from .qt_studio import launch_qt_studio
+        return launch_qt_studio(initial_sources=init_paths or None)
     if args.command == "convert":
         return cmd_convert(args)
     if args.command == "convert-track":

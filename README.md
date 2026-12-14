@@ -12,7 +12,7 @@
   &nbsp;|&nbsp;
   <a href="https://www.bilibili.com/video/BV1HcCmzFE8H/"><strong>Bilibili (中文演示 · BV1HcCmzFE8H)</strong></a>
   &nbsp;|&nbsp;
-  <a href="https://github.com/ArakiW/ac2evo-converter/releases"><strong>Download Portable EXE (v0.13.0)</strong></a>
+  <a href="https://github.com/ArakiW/ac2evo-converter/releases"><strong>Download Portable EXE (v0.14.0)</strong></a>
 </p>
 
 <p align="center">
@@ -20,12 +20,12 @@
 </p>
 
 <p align="center">
-  <img src="docs/studio_showroom_pagani_v0130.png" alt="ac2evo Studio v0.13.0 — Real-Time WebGL2 3D PBR Showroom (Pagani Huayra BC)" width="49%">
-  <img src="docs/studio_showroom_f1_v0130.png" alt="ac2evo Studio v0.13.0 — Real-Time WebGL2 3D Showroom (Red Bull F1 RB20)" width="49%">
+  <img src="docs/studio_showroom_pagani_v0140.png" alt="ac2evo Studio v0.14.0 — Pure Native Qt 6 + OpenGL 3.3 3D PBR Showroom (Pagani Huayra BC)" width="49%">
+  <img src="docs/studio_showroom_f1_v0140.png" alt="ac2evo Studio v0.14.0 — Pure Native Qt 6 + OpenGL 3.3 3D PBR Showroom (Red Bull F1 RB20)" width="49%">
 </p>
 <p align="center">
-  <img src="docs/studio_dyno_v0120.png" alt="ac2evo Studio — Workshop Dyno & Tuning Lab" width="49%">
-  <img src="docs/studio_track_v0120.png" alt="ac2evo Studio — AC1 Track Converter with AI Spline Map" width="49%">
+  <img src="docs/studio_dyno_v0140.png" alt="ac2evo Studio v0.14.0 — Native Qt 6 Workshop Dyno & Tuning Lab" width="49%">
+  <img src="docs/studio_track_v0140.png" alt="ac2evo Studio v0.14.0 — Native Qt 6 AC1 Track Converter with AI Spline Map" width="49%">
 </p>
 
 ---
@@ -53,10 +53,10 @@ Before running the converter, make sure you have installed via **Steam**:
 
 #### Option 1: Portable Windows EXE (Recommended — No Python Needed)
 
-1. Download the latest `AC2EVO_Converter_v0.13.0_win64.zip` from **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)**.
+1. Download the latest `AC2EVO_Converter_v0.14.0_win64.zip` from **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)**.
 2. **Extract the full archive** to any folder (keep `AC2EVO_Converter.exe` next to its `_internal` folder).
-3. Double-click `AC2EVO_Converter.exe` to launch **ac2evo Studio** (native desktop app window — pass `--legacy-tk` if you prefer the classic Tkinter UI).
-4. Drag-and-drop `.kspkg` / `.json` mods or AC1 `.zip` archives anywhere on the window, or pick cars/tracks from your scanned local AC1 library.
+3. Double-click `AC2EVO_Converter.exe` to launch **ac2evo Studio** — a **100% pure native Qt 6 + OpenGL 3.3 desktop application** (zero browser, zero Microsoft Edge, zero WebView2, zero local HTTP ports; pass `--legacy-tk` for classic Tkinter).
+4. Drag-and-drop AC1 car/track **folders**, `.zip` archives, or ready `.kspkg` / `.json` mods directly onto the window, or pick from your scanned local AC1 library.
 5. Packages are automatically installed to `%USERPROFILE%\Saved Games\ACE\mods\` (compatible with NTFS junctions to store mods on `D:` drive). Launch AC EVO and drive.
 
 #### Option 2: Run from Source (Python 3.10+)
@@ -96,10 +96,11 @@ python -m ac2evo convert ks_pagani_huayra_bc --workspace
 python scripts/build_release_package.py
 ```
 
-### ✨ Core Highlights (v0.13.0)
+### ✨ Core Highlights (v0.14.0)
 
-- **Integrated Real-Time WebGL2 3D PBR Showroom (New in v0.13.0)**: Zero-dependency offline WebGL2 PBR engine (GGX metallic-roughness + automotive clearcoat + procedural studio softbox reflections + Fresnel glass + ACES tonemapping) built right into `ac2evo Studio`. Preview both **installed AC EVO `.kspkg` mods** (instantly reflecting paint & custom livery edits) and **unconverted local AC1 `.kn5` cars** with 360° orbit + 6 camera presets, live wheel spin & front steering (`-32° ~ +32°`), live `VehicleLight` headlights/taillights toggle, wireframe overlay, 3 studio lighting rigs, and interactive material highlighting chips.
-- **All-New Original `ac2evo Studio` Desktop Workbench**: Six dedicated Pit-Wall Telemetry stations — **Car Converter**, **Track Converter**, **Mod Library**, **3D Showroom**, **Workshop Dyno & Tuning**, and **Livery & PBR Material Studio** — with window-wide drag-and-drop for `.kspkg`, `.json`, and AC1 `.zip` archives.
+- **100% Pure Native Qt 6 + OpenGL 3.3 Core Desktop App (New in v0.14.0)**: Completely browser-free, zero Microsoft Edge, zero WebView2, zero local HTTP ports. Built on open-source Qt 6 (`PySide6-Essentials`), antialiased `QPainter` Pit-Wall telemetry widgets, and native OS file/folder drag-and-drop.
+- **Hardware-Accelerated OpenGL 3.3 Core 3D PBR Showroom (`4× MSAA`)**: Zero-copy in-memory GPU PBR renderer (GGX metallic-roughness + automotive clearcoat + procedural studio softbox reflections + Fresnel glass + ACES tonemapping). Preview both **installed AC EVO `.kspkg` mods** (instantly reflecting paint & custom livery edits) and **unconverted local AC1 `.kn5` cars** with 360° orbit + 6 camera presets, live wheel spin & front steering (`-32° ~ +32°`), live `VehicleLight` headlights/taillights toggle, hardware wireframe overlay, 3 studio lighting rigs, and interactive material highlighting chips.
+- **Six Original Pit-Wall Telemetry Stations**: **Car Converter**, **Track Converter**, **Mod Library**, **3D Showroom**, **Workshop Dyno & Tuning**, and **Livery & PBR Material Studio**.
 - **AC1 → AC EVO Track Converter (New in v0.12.0)**: Converts unencrypted AC1 tracks (single & multi-layout) into official AC EVO `.track`, `.scene`, spatial static mesh chunks, `surfaces.ini` physics colliders (`SurfaceDefinitionData`), starting grids, pitboxes, hotlap spawns, timing gates, `fast_lane.ai` / `pit_lane.ai` (`AISplineData`), SVG + texture trackmaps, optional SDK Editor workspace, and a **non-destructive** `ac2evo_tracks_registry.kspkg` overlay (never modifies Steam's original `content.kspkg`).
 - **Workshop Tuning, Dyno Lab & Variant Cloning (New in v0.12.0)**: Inspect installed car `.kspkg` packages directly with a live dual-trace HP/Torque dyno chart (with dashed stock baseline comparison), tune power multiplier, redline RPM, turbo boost (including bolt-on turbo), drivetrain (`RWD`/`FWD`/`AWD`), final drive, mass, brakes, springs, camber, aero, swap across 351 official tyres and 81 official sound banks, **clone independent variants** side-by-side (Stock vs Tuned / Custom Livery), and restore automatic stock `.kspkg.bak` backups in one click.
 - **Livery & PBR Material Studio (New in v0.12.0)**: Real-time optical PBR sphere preview for editing car paint tint, roughness, metalness, and clearcoat, plus drag-and-drop PNG/JPG/DDS livery texture replacement and optional showroom thumbnail refresh.
@@ -141,10 +142,10 @@ python scripts/build_release_package.py
 
 #### 方式一：下载绿色免安装 EXE（推荐，无需 Python）
 
-1. 前往 **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)** 下载最新 `AC2EVO_Converter_v0.13.0_win64.zip`。
+1. 前往 **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)** 下载最新 `AC2EVO_Converter_v0.14.0_win64.zip`。
 2. **完整解压**到任意目录（保持 `AC2EVO_Converter.exe` 与同级 `_internal` 文件夹在一起）。
-3. 双击 `AC2EVO_Converter.exe` 启动全新 **ac2evo Studio** 桌面工坊（如需旧版 Tkinter 界面，可带 `--legacy-tk` 参数运行）。
-4. 支持把 `.kspkg` / `.json` 或 AC1 车辆/赛道 `.zip` 直接拖进窗口安装或预选，也可在左侧本地库批量勾选一键转换。
+3. 双击 `AC2EVO_Converter.exe` 启动 **100% 纯原生 Qt 6 + OpenGL 3.3 桌面客户端** `ac2evo Studio`（零浏览器、零微软 Edge、零 WebView2、零本地端口；如需旧版 Tkinter 界面，可带 `--legacy-tk` 参数运行）。
+4. 支持直接把 AC1 车辆/赛道**整个文件夹**、`.zip` 或成品 `.kspkg` / `.json` 拖进窗口安装或预选，也可在左侧本地库批量勾选一键转换。
 5. 转换完成后自动写入 `%USERPROFILE%\Saved Games\ACE\mods\`（兼容 NTFS 目录联接迁移到 D 盘以节省 C 盘空间），启动 AC EVO 即可游玩。
 
 #### 方式二：从源码运行（Python 3.10+）
@@ -184,10 +185,11 @@ python -m ac2evo convert ks_pagani_huayra_bc --workspace
 python scripts/build_release_package.py
 ```
 
-### ✨ 当前版本核心特性（v0.13.0）
+### ✨ 当前版本核心特性（v0.14.0）
 
-- **内置实时 WebGL2 3D PBR 展厅（v0.13.0 新增）**：纯离线零依赖自研 WebGL2 PBR 渲染器（GGX 金属粗糙度 + 汽车清漆层 + 棚拍柔光灯带反射 + 菲涅尔透明车窗 + ACES 色调映射），同时支持实时预览 **已安装 AC EVO `.kspkg` 模组**（涂装修改立即可见）与 **本地未转换 AC1 `.kn5` 原车**；内置 360° 自由视角与 6 档预设机位、转台自转、轮毂旋转与前轮转向（`-32° ~ +32°`）、真实 `VehicleLight` 车灯开关、拓扑线框叠加、3 套棚拍环境光与材质高亮检查。
-- **全新原创 `ac2evo Studio` 桌面工坊**：原创 Pit-Wall 赛道工程遥测风格，集成 **车辆转换**、**赛道转换**、**Mod 车库**、**3D 展厅**、**动力工坊**、**涂装材质** 六大工位，支持全窗口拖放 `.kspkg` / `.json` / AC1 `.zip`。
+- **100% 纯原生 Qt 6 + OpenGL 3.3 桌面客户端（v0.14.0 重构）**：彻底移除任何网页、微软 Edge、WebView2 与本地 HTTP 端口依赖，基于开源 Qt 6 (`PySide6`) 与原生 `QPainter` 矢量控件打造，原生支持直接拖放文件夹 / `.zip` / `.kspkg` / `.json`。
+- **硬件加速 OpenGL 3.3 Core 实时 3D PBR 展厅（4× MSAA）**：零拷贝直读内存网格，支持 GGX 金属粗糙度 + 汽车清漆层 + 棚拍柔光灯带反射 + 菲涅尔透明车窗 + ACES 色调映射；同时支持实时预览 **已安装 AC EVO `.kspkg` 模组**（涂装修改立即可见）与 **本地未转换 AC1 `.kn5` 原车**；内置 360° 自由视角与 6 档预设机位、转台自转、轮毂旋转与前轮转向（`-32° ~ +32°`）、真实 `VehicleLight` 车灯开关、硬件拓扑线框叠加、3 套棚拍光照与材质高亮检查。
+- **六大原创 Pit-Wall 赛道遥测工位**：**车辆转换**、**赛道转换**、**Mod 车库**、**3D 展厅**、**动力工坊**、**涂装材质**。
 - **AC1 → AC EVO 赛道转换器（v0.12.0 新增）**：支持单/多布局 AC1 赛道与实时 `fast_lane.ai` 矢量地图预览，自动转换空间分块静态网格、`surfaces.ini` 路面物理碰撞体（`SurfaceDefinitionData`）、发车格/维修区/计时门、`AISplineData`、SVG + 贴图赛道图与可选官方 SDK 工程目录，并生成**非破坏性** `ac2evo_tracks_registry.kspkg` 注册表覆盖包（绝不修改 Steam 原版 `content.kspkg`）。
 - **动力与底盘工坊 + 独立变体克隆（v0.12.0 新增）**：直接读取已安装车辆 `.kspkg`，实时渲染双曲线马力机（琥珀马力 + 冰青扭矩 + 原厂虚线基准），支持动力倍率、断油红线、涡轮增压（支持外挂增压）、驱动形式（RWD/FWD/AWD）、主减速比、整备质量、刹车、弹簧、倾角、空力、351 套官方轮胎与 81 套官方声浪更换；支持**无损克隆独立变体**（原厂与改装版并存）及修改前自动创建 `.kspkg.bak` 一键还原。
 - **涂装与 PBR 材质实验室（v0.12.0 新增）**：内置实时光学 PBR 材质球，自由调节车漆色调、粗糙度、金属度、清漆层，支持直接拖入 PNG/JPG/DDS 替换车身涂装并同步刷新展厅缩略图。

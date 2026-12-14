@@ -43,8 +43,8 @@ def main() -> int:
             launch_gui(initial_sources=init_sources or None)
             return 0
 
-        from ac2evo.studio_server import launch_studio
-        return launch_studio(initial_sources=init_sources or None)
+        from ac2evo.qt_studio import launch_qt_studio
+        return launch_qt_studio(initial_sources=init_sources or None)
     except Exception:
         _show_fatal_error(f"AC2EVO Converter 启动出错：\n\n{traceback.format_exc()}")
         return 1

@@ -1472,13 +1472,13 @@ class Ac2EvoStudioWindow(QMainWindow):
         self.btn_sr_wheel = QPushButton("轮毂旋转")
         self.btn_sr_wheel.setProperty("role", "toggle")
         self.btn_sr_wheel.setCheckable(True)
-        self.btn_sr_wheel.toggled.connect(lambda v: setattr(self.gl_showroom, "wheel_spin", v))
+        self.btn_sr_wheel.toggled.connect(self._on_sr_wheel_spin_toggled)
 
         self.btn_sr_lights = QPushButton("车灯开关")
         self.btn_sr_lights.setProperty("role", "toggle")
         self.btn_sr_lights.setCheckable(True)
         self.btn_sr_lights.setChecked(True)
-        self.btn_sr_lights.toggled.connect(lambda v: (setattr(self.gl_showroom, "lights_on", v), self.gl_showroom.update()))
+        self.btn_sr_lights.toggled.connect(self._on_sr_lights_toggled)
 
         self.btn_sr_wire = QPushButton("线框检查")
         self.btn_sr_wire.setProperty("role", "toggle")
@@ -1601,6 +1601,17 @@ class Ac2EvoStudioWindow(QMainWindow):
         self.gl_showroom.steer_deg = float(deg)
         self.gl_showroom.update()
 
+    def _on_sr_wheel_spin_toggled(self, on: bool) -> None:
+        self.gl_showroom.wheel_spin = bool(on)
+        if on:
+            self.gl_showroom.start_rendering()
+        self.gl_showroom.update()
+
+    def _on_sr_lights_toggled(self, on: bool) -> None:
+        self.gl_showroom.lights_on = bool(on)
+        self.gl_showroom.start_rendering()
+        self.gl_showroom.update()
+
     def open_in_showroom(self, source: str, item_id: str, force: bool = False) -> None:
         src = "ac1" if source == "ac1" else "evo"
         self._sr_source = src
@@ -1646,8 +1657,11 @@ class Ac2EvoStudioWindow(QMainWindow):
         self.lbl_sr_pill.setProperty("kind", "sfx" if is_evo else "lcd")
         self.lbl_sr_pill.style().unpolish(self.lbl_sr_pill)
         self.lbl_sr_pill.style().polish(self.lbl_sr_pill)
+        has_popup = int(st.get("popup_bones", 0)) > 0
+        self.btn_sr_lights.setText("车灯 / 跳灯开关" if has_popup else "车灯开关")
+        popup_tag = f" · 跳灯×{st['popup_bones']}" if has_popup else ""
         self.lbl_sr_telemetry.setText(
-            f"{st['tris']:,} tris · {st['verts']:,} verts · {st['materials']} mats · {st['textures']} tex · 轴距 {b['wheelbase_m']:.2f}m · 轮距 {b['track_m']:.2f}m"
+            f"{st['tris']:,} tris · {st['verts']:,} verts · {st['materials']} mats · {st['textures']} tex{popup_tag} · 轴距 {b['wheelbase_m']:.2f}m · 轮距 {b['track_m']:.2f}m"
         )
 
         self.btn_sr_jump_tune.setVisible(is_evo)

@@ -14,11 +14,11 @@ ks_ferrari_296_gt3, ks_ferrari_f2004):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
-from .ac1_reader import Ac1CarPackage, Ac1Kn5, parse_vec3_str
+from .ac1_reader import Ac1CarPackage, Ac1Kn5, Ac1KsAnim, parse_vec3_str
 from .proto_loader import get_message_class
 
 
@@ -80,6 +80,46 @@ def _merge_rgb_mask(a: Tuple[int, int, int], b: Tuple[int, int, int]) -> Tuple[i
     return (max(a[0], b[0]), max(a[1], b[1]), max(a[2], b[2]))
 
 
+_NON_LIGHT_NAME_TOKENS = (
+    "CAR_BODY", "CHASSIS", "SKIN_LIGHTS", "SKINLIGHTS", "NUMBERPLATE", "NUMBER_PLATE",
+    "LICENSE", "TARGA", "DIALS", "DISPLAY", "DASH", "COCKPIT", "BUTTON", "SWITCH",
+    "LIGHTSON", "LIGHTS_ON", "INT_", "INTERIOR", "HOOD", "ROOF", "DOOR", "STEER",
+    "EXHAUST", "WING", "SPOILER", "DIFFUSER", "MIRROR", "GLASS", "WINDOW", "WINDSCREEN",
+)
+
+_NON_LIGHT_MAT_TOKENS = (
+    "skin", "carpaint", "livery", "chassis", "leather", "carpet", "alcantara",
+    "cockpit", "interior", "carbon", "tyre", "tire", "rubber", "rim", "wheel",
+)
+
+
+def _is_plausible_light_geometry(
+    matches: List[Tuple[int, np.ndarray, int, str]],
+    tok_up: str,
+    is_explicit_role: bool = False,
+) -> bool:
+    """Reject giant chassis/body/interior meshes accidentally referenced by AC1 lights.ini."""
+    if not matches:
+        return False
+    if tok_up in ("OBJECT", "MESH", "BODY", "CAR", "EXTERIOR", "SKIN", "CHASSIS"):
+        return False
+    if not is_explicit_role and any(bad in tok_up for bad in _NON_LIGHT_NAME_TOKENS):
+        return False
+    total_tris = sum(tc for _, _, tc, _ in matches)
+    if total_tris <= 0 or total_tris > 6000:
+        return False
+    all_pts = np.concatenate([p for _, p, _, _ in matches], axis=0)
+    span = all_pts.max(axis=0) - all_pts.min(axis=0)
+    # Real headlights / taillights (even a full-width rear lightbar) stay compact in Z and Y
+    if float(span[2]) > 1.30 or float(span[1]) > 0.78:
+        return False
+    # Reject body-paint / carbon / leather materials unless very small dedicated lamp geometry
+    mat_names = [mn for _, _, _, mn in matches]
+    if total_tris > 1200 and all(any(bad in mn for bad in _NON_LIGHT_MAT_TOKENS) for mn in mat_names):
+        return False
+    return True
+
+
 def discover_exterior_lights(
     car: Ac1CarPackage,
     kn5: Ac1Kn5,
@@ -88,8 +128,10 @@ def discover_exterior_lights(
     out = ExteriorLightDiscovery()
     lights_ini = car.get_ini("lights.ini")
 
-    # Index exterior KN5 meshes by uppercase node token -> list of (material_id, world_pts)
-    node_meshes: Dict[str, List[Tuple[int, np.ndarray]]] = {}
+    # Index exterior KN5 meshes: exact leaf name first, guarded parent group second, material name third
+    leaf_meshes: Dict[str, List[Tuple[int, np.ndarray, int, str]]] = {}
+    parent_meshes: Dict[str, List[Tuple[int, np.ndarray, int, str]]] = {}
+    mat_meshes: Dict[str, List[Tuple[int, np.ndarray, int, str, str]]] = {}
     for km in kn5.meshes:
         if not km.visible or not km.renderable or len(km.positions) < 3 or len(km.indices) < 3:
             continue
@@ -102,9 +144,15 @@ def discover_exterior_lights(
         pts = km.positions @ m[:3, :3] + m[3, :3]
         if not np.all(np.isfinite(pts)):
             continue
-        # Register under both exact mesh name and parent group tokens (AC1 lights.ini often references parent node)
-        for tok in set(toks[-2:]):
-            node_meshes.setdefault(tok, []).append((km.material_id, pts))
+        tri_cnt = len(km.indices) // 3
+        mname = kn5.materials[km.material_id].name.lower() if 0 <= km.material_id < len(kn5.materials) else ""
+        rec = (km.material_id, pts, tri_cnt, mname)
+        leaf_tok = toks[-1]
+        leaf_meshes.setdefault(leaf_tok, []).append(rec)
+        if len(toks) >= 2 and toks[-2] != leaf_tok:
+            parent_meshes.setdefault(toks[-2], []).append(rec)
+        if mname:
+            mat_meshes.setdefault(mname.upper(), []).append((km.material_id, pts, tri_cnt, mname, leaf_tok))
 
     front_l_pts: List[np.ndarray] = []
     front_r_pts: List[np.ndarray] = []
@@ -158,123 +206,174 @@ def discover_exterior_lights(
                 if len(rp) > 0:
                     rear_r_pts.append(rp)
 
-    # 1. Parse AC1 lights.ini sections ([LIGHT_*], [BRAKE_*], [REVERSE_*], [BLINKER_*])
+    # 1. Parse AC1 lights.ini sections ([LIGHT_*], [BRAKE_*], [REVERSE_*], [BLINKER_*], [FOG_*])
     for sec_name, sec in lights_ini.items():
         su = sec_name.upper()
         if not any(su.startswith(p) for p in ("LIGHT_", "BRAKE_", "REVERSE_", "BLINKER_", "FOG_")):
             continue
-        raw_name = (sec.get("NAME") or "").strip()
-        if not raw_name:
+        if su.startswith("LIGHT_ANIMATION"):
             continue
-        tok_up = raw_name.upper()
-        matches = node_meshes.get(tok_up)
-        if not matches:
+        raw_name = (sec.get("NAME") or "").strip()
+        raw_mat = (sec.get("MATERIAL") or "").strip()
+        if not raw_name and not raw_mat:
             continue
 
         raw_col = parse_vec3_str(sec.get("COLOR"), (0.0, 0.0, 0.0))
-        role_str = f"{su} {tok_up} {sec.get('ROLE', '').upper()}"
-        all_pts = np.concatenate([p for _, p in matches], axis=0)
-        cx = float(all_pts[:, 0].mean())
-        cz = float(all_pts[:, 2].mean())
-        is_front = cz >= 0.20
+        off_col = parse_vec3_str(sec.get("OFF_COLOR"), (0.0, 0.0, 0.0))
+        col_peak = max(raw_col[0], raw_col[1], raw_col[2])
+        # Skip intentionally disabled COLOR=0,0,0 entries (e.g. Pagani LIGHT_BUMPER)
+        if col_peak < 0.01 and max(off_col) < 0.01:
+            continue
+        eff_col = raw_col if col_peak >= 0.01 else off_col
+        eff_peak = max(eff_col[0], eff_col[1], eff_col[2])
 
-        # Check material/color signature (red vs amber vs white)
-        nr, ng, nb = _normalize_light_rgb(raw_col, (1.0, 0.98, 0.94) if is_front else (1.0, 0.02, 0.01))
-        is_amber = (nr > 0.7 and 0.18 <= ng <= 0.72 and nb < 0.25)
+        target_entries: List[Tuple[str, List[Tuple[int, np.ndarray, int, str]]]] = []
+        if raw_name:
+            tok_up = raw_name.upper()
+            matches = leaf_meshes.get(tok_up) or parent_meshes.get(tok_up)
+            if matches:
+                target_entries.append((tok_up, matches))
+        elif raw_mat:
+            m_hits = mat_meshes.get(raw_mat.upper())
+            if m_hits:
+                by_leaf: Dict[str, List[Tuple[int, np.ndarray, int, str]]] = {}
+                for mid, pts, tc, mn, ltok in m_hits:
+                    by_leaf.setdefault(ltok, []).append((mid, pts, tc, mn))
+                for ltok, mlist in by_leaf.items():
+                    target_entries.append((ltok, mlist))
 
-        if su.startswith("BRAKE_") or any(k in role_str for k in ("BRAKE", "STOP_LIGHT", "STOPLIGHT")):
-            f1, f2 = (0, 255, 0), (0, 0, 0)
-            col = _normalize_light_rgb(raw_col, (1.0, 0.02, 0.01))
-            rtag = "brake"
-            is_front = False
-            out.has_brake_lights = True
-        elif su.startswith("REVERSE_") or any(k in role_str for k in ("REVERSE", "RETROMARCIA", "BACKLIGHT")):
-            f1, f2 = (0, 0, 0), (0, 255, 0)
-            col = _normalize_light_rgb(raw_col, (1.0, 1.0, 1.0))
-            rtag = "reverse"
-            is_front = False
-            out.has_reverse_lights = True
-        elif su.startswith("BLINKER_") or any(k in role_str for k in ("TURN", "BLINK", "INDICAT", "FRECC", "HAZARD")) or is_amber:
-            f1, f2 = (0, 0, 0), (255, 0, 0)
-            col = _normalize_light_rgb(raw_col, (1.0, 0.30, 0.0))
-            rtag = "ind_f" if is_front else "ind_r"
-            out.has_indicators = True
-        elif is_front:
-            if any(k in role_str for k in ("DRL", "DAYLIGHT", "DAY_LIGHT", "POS_", "POSITION", "PARK")):
-                f1, f2 = (255, 0, 0), (0, 0, 255)
-                rtag = "drl"
-            elif any(k in role_str for k in ("HIGHBEAM", "HIGH_BEAM", "ABBAGL")):
-                f1, f2 = (0, 0, 255), (0, 0, 0)
-                rtag = "high"
-            elif any(k in role_str for k in ("LOWBEAM", "LOW_BEAM", "ANABBAGL")):
+        is_explicit_sec = su.startswith(("BRAKE_", "REVERSE_", "BLINKER_", "FOG_"))
+        for tok_up, matches in target_entries:
+            role_str = f"{su} {tok_up} {sec.get('ROLE', '').upper()}"
+            is_explicit_role = is_explicit_sec or any(
+                k in role_str for k in ("HEAD", "TAIL", "BRAKE", "STOP", "REVERSE", "DRL", "RAIN", "FOG", "BLINK", "TURN", "IND", "LOWBEAM", "HIGHBEAM", "GLOW")
+            )
+            # Skip dim unlabelled interior button/dial LEDs (COLOR <= 3.0) placed outside COCKPIT_HR
+            if eff_peak <= 3.0 and not is_explicit_role:
+                continue
+            if not _is_plausible_light_geometry(matches, tok_up, is_explicit_role=is_explicit_role):
+                continue
+
+            all_pts = np.concatenate([p for _, p, _, _ in matches], axis=0)
+            cx = float(all_pts[:, 0].mean())
+            cz = float(all_pts[:, 2].mean())
+            is_front = cz >= 0.25
+
+            # Check material/color signature (red vs amber vs white)
+            nr, ng, nb = _normalize_light_rgb(eff_col, (1.0, 0.98, 0.94) if is_front else (1.0, 0.02, 0.01))
+            is_amber = (nr > 0.70 and 0.18 <= ng <= 0.72 and nb < 0.28)
+            is_strong_red = (nr > 0.80 and ng < 0.22 and nb < 0.22)
+            is_white_or_blue = (nr > 0.65 and ng > 0.65 and nb > 0.65) or (nb > 0.85 and nr < 0.35 and ng < 0.35)
+
+            if su.startswith("BRAKE_") or any(k in role_str for k in ("BRAKE", "STOP_LIGHT", "STOPLIGHT")):
                 f1, f2 = (0, 255, 0), (0, 0, 0)
-                rtag = "low"
+                col = (1.0, 0.03, 0.01) if is_white_or_blue else _normalize_light_rgb(eff_col, (1.0, 0.02, 0.01))
+                rtag = "brake"
+                is_front = False
+                out.has_brake_lights = True
+            elif su.startswith("REVERSE_") or any(k in role_str for k in ("REVERSE", "RETROMARCIA", "BACKLIGHT")):
+                f1, f2 = (0, 0, 0), (0, 255, 0)
+                col = _normalize_light_rgb(eff_col, (1.0, 1.0, 1.0))
+                rtag = "reverse"
+                is_front = False
+                out.has_reverse_lights = True
+            elif su.startswith("BLINKER_") or any(k in role_str for k in ("TURN", "BLINK", "INDICAT", "FRECC", "HAZARD")) or is_amber:
+                f1, f2 = (0, 0, 0), (255, 0, 0)
+                col = _normalize_light_rgb(eff_col, (1.0, 0.32, 0.0))
+                rtag = "ind_f" if is_front else "ind_r"
+                out.has_indicators = True
+            elif is_front:
+                if is_strong_red:
+                    # Front red-colored bumper/side-marker in AC1 -> route as amber front marker/indicator, NEVER red headlights!
+                    f1, f2 = (0, 0, 0), (255, 0, 0)
+                    col = (1.0, 0.35, 0.02)
+                    rtag = "ind_f"
+                    out.has_indicators = True
+                else:
+                    if any(k in role_str for k in ("DRL", "DAYLIGHT", "DAY_LIGHT", "POS_", "POSITION", "PARK")):
+                        f1, f2 = (255, 0, 0), (0, 0, 255)
+                        rtag = "drl"
+                    elif any(k in role_str for k in ("HIGHBEAM", "HIGH_BEAM", "ABBAGL")):
+                        f1, f2 = (0, 0, 255), (0, 0, 0)
+                        rtag = "high"
+                    elif any(k in role_str for k in ("LOWBEAM", "LOW_BEAM", "ANABBAGL")):
+                        f1, f2 = (0, 255, 0), (0, 0, 0)
+                        rtag = "low"
+                    else:
+                        f1, f2 = (0, 255, 255), (0, 0, 0)
+                        rtag = "head"
+                    col = _normalize_light_rgb(eff_col, (1.0, 0.98, 0.94))
+                    out.has_front_lights = True
             else:
-                # Standard AC1 headlight illuminates on both lowbeam & highbeam/flash!
-                f1, f2 = (0, 255, 255), (0, 0, 0)
-                rtag = "head"
-            col = _normalize_light_rgb(raw_col, (1.0, 0.98, 0.94))
-            out.has_front_lights = True
-        else:
-            # Rear [LIGHT_*]: distinguish rain/fog/F1 center light vs rear tail light
-            if su.startswith("FOG_") or any(k in role_str for k in ("RAIN", "FOG", "F1_LIGHT", "REAR_LED")):
-                f1, f2 = (0, 0, 255), (0, 0, 0)
-                col = _normalize_light_rgb(raw_col, (1.0, 0.02, 0.01))
-                rtag = "rain"
-                out.has_rain_lights = True
-            elif abs(cx) < 0.22 and (all_pts[:, 0].max() - all_pts[:, 0].min()) < 0.35 and not any(
-                k in role_str for k in ("PLATE", "LICENSE", "TARGA", "THIRD", "3RD", "CENTRAL_BRAKE")
-            ):
-                # Single centered rear lamp (F1/LMP rain light or central rear fog)
-                f1, f2 = (0, 0, 255), (0, 0, 0)
-                col = _normalize_light_rgb(raw_col, (1.0, 0.02, 0.01))
-                rtag = "rain"
-                out.has_rain_lights = True
-            else:
-                f1, f2 = (255, 0, 0), (0, 0, 0)
-                col = _normalize_light_rgb(raw_col, (1.0, 0.02, 0.01))
-                rtag = "rear"
-                out.has_rear_lights = True
+                # Rear [LIGHT_*]: distinguish rain/fog/F1 center light vs rear tail light
+                rear_col = (1.0, 0.03, 0.01) if is_white_or_blue else _normalize_light_rgb(eff_col, (1.0, 0.03, 0.01))
+                if su.startswith("FOG_") or any(k in role_str for k in ("RAIN", "FOG", "F1_LIGHT", "REAR_LED")):
+                    f1, f2 = (0, 0, 255), (0, 0, 0)
+                    col = rear_col
+                    rtag = "rain"
+                    out.has_rain_lights = True
+                elif abs(cx) < 0.22 and (all_pts[:, 0].max() - all_pts[:, 0].min()) < 0.35 and not any(
+                    k in role_str for k in ("PLATE", "LICENSE", "TARGA", "THIRD", "3RD", "CENTRAL_BRAKE")
+                ):
+                    f1, f2 = (0, 0, 255), (0, 0, 0)
+                    col = rear_col
+                    rtag = "rain"
+                    out.has_rain_lights = True
+                else:
+                    f1, f2 = (255, 0, 0), (0, 0, 0)
+                    col = rear_col
+                    rtag = "rear"
+                    out.has_rear_lights = True
 
-        mat_id = matches[0][0]
-        _register(tok_up, mat_id, all_pts, f1, f2, col, rtag, is_front)
+            mat_id = matches[0][0]
+            _register(tok_up, mat_id, all_pts, f1, f2, col, rtag, is_front)
 
-    # 2. Heuristic fallback for cars with missing/sparse lights.ini: scan exterior light-named meshes
-    if not out.mesh_specs:
+    # 2. Heuristic fallback for cars with missing/partial lights.ini: scan exterior light-named meshes
+    if not out.has_front_lights or not out.has_rear_lights:
         for km in kn5.meshes:
             if not km.visible or not km.renderable or len(km.positions) < 3 or len(km.indices) < 3:
                 continue
             toks = [t.upper() for t in km.node_path.split("/") if t]
             if _is_interior_or_ignored_path(toks):
                 continue
+            tok_up = km.name.upper()
+            if tok_up in out.mesh_specs:
+                continue
             mname = kn5.materials[km.material_id].name.lower() if 0 <= km.material_id < len(kn5.materials) else ""
-            # Skip transparent glass covers over lights (keep the reflective lamp emitter inside)
-            if any(g in mname for g in ("glass", "window", "lens_clear", "cover")):
+            if any(g in mname for g in ("glass", "window", "lens_clear", "cover", "skin", "carpaint", "body", "carbon")):
                 continue
             combined = f"{km.name.lower()} {mname}"
-            if not any(k in combined for k in ("headlight", "taillight", "brakelight", "stoplight", "rearlight", "rainlight", "reverselight")):
+            if not any(
+                k in combined
+                for k in (
+                    "headlight", "taillight", "brakelight", "stoplight", "rearlight",
+                    "rainlight", "reverselight", "light_front", "light_rear",
+                    "lights_headlight", "tail_lens", "brake_lens", "front_light", "rear_light", "drl",
+                )
+            ):
                 continue
             m = km.world_matrix
             if not np.all(np.isfinite(m)):
                 continue
             pts = km.positions @ m[:3, :3] + m[3, :3]
+            if not _is_plausible_light_geometry([(km.material_id, pts, len(km.indices) // 3, mname)], tok_up, is_explicit_role=True):
+                continue
             cz = float(pts[:, 2].mean())
-            tok_up = km.name.upper()
-            if "brake" in combined or "stop" in combined:
-                _register(tok_up, km.material_id, pts, (255, 255, 0), (0, 0, 0), (1.0, 0.02, 0.01), "rear_brake", False)
+            if ("brake" in combined or "stop" in combined) and cz < 0.20:
+                _register(tok_up, km.material_id, pts, (255, 255, 0), (0, 0, 0), (1.0, 0.03, 0.01), "rear_brake", False)
                 out.has_rear_lights = True
                 out.has_brake_lights = True
-            elif "reverse" in combined:
+            elif "reverse" in combined and cz < 0.20:
                 _register(tok_up, km.material_id, pts, (0, 0, 0), (0, 255, 0), (1.0, 1.0, 1.0), "reverse", False)
                 out.has_reverse_lights = True
-            elif "rain" in combined:
-                _register(tok_up, km.material_id, pts, (0, 0, 255), (0, 0, 0), (1.0, 0.02, 0.01), "rain", False)
+            elif "rain" in combined and cz < 0.20:
+                _register(tok_up, km.material_id, pts, (0, 0, 255), (0, 0, 0), (1.0, 0.03, 0.01), "rain", False)
                 out.has_rain_lights = True
-            elif cz >= 0.20:
+            elif cz >= 0.25 and not out.has_front_lights:
                 _register(tok_up, km.material_id, pts, (0, 255, 255), (0, 0, 0), (1.0, 0.98, 0.94), "head", True)
                 out.has_front_lights = True
-            else:
-                _register(tok_up, km.material_id, pts, (255, 0, 0), (0, 0, 0), (1.0, 0.02, 0.01), "rear", False)
+            elif cz < -0.25 and not out.has_rear_lights:
+                _register(tok_up, km.material_id, pts, (255, 0, 0), (0, 0, 0), (1.0, 0.03, 0.01), "rear", False)
                 out.has_rear_lights = True
 
     def _centroid(chunks: List[np.ndarray]) -> Optional[Tuple[float, float, float]]:
@@ -510,3 +609,180 @@ def populate_actor_physical_lights(
         rl.location = loc_vals.get("PhysicalLightType_Rain", 4)
         _set_tf(rl.transform, lights_info.rain_pos, (116.5, 0.0, -180.0))
         rl.light_functions.append(fn_vals.get("CarLightingFunction_light_rainfog", 5))
+
+
+# ---------------------------------------------------------------------------
+# Pop-up Headlights Rig & Official AC EVO AnimationData Converter
+# ---------------------------------------------------------------------------
+
+@dataclass
+class PopupLightsRig:
+    # (bone_name, parent_bone_name, local_bind_matrix_4x4) in parent-before-child order
+    bones: List[Tuple[str, str, np.ndarray]] = field(default_factory=list)
+    # KN5 node_name_upper -> EVO bone name
+    bone_name_map: Dict[str, str] = field(default_factory=dict)
+    # Serialized official AC EVO AnimationData protobuf (<car_id>_ext_lights.animation)
+    animation_bytes: bytes = b""
+
+
+_POPUP_FORBIDDEN_ANCESTORS = (
+    "COCKPIT", "INT_BASE", "INTERIOR", "STEER_", "STEERING", "DRIVER:", "AC_CREW",
+    "CREW_", "RIG_", "WHEEL_", "RIM_", "HUB_", "SUSP_", "DISC_", "COLLIDER",
+)
+_POPUP_FORBIDDEN_SELF = (
+    "STALK", "SWITCH", "BUTTON", "PEDAL", "WIPER", "DOOR", "HOOD", "WING", "SPOILER",
+)
+
+
+def _write_matrix_msg(mat_msg, m: np.ndarray) -> None:
+    mat_msg.m00 = float(m[0, 0]); mat_msg.m01 = float(m[0, 1]); mat_msg.m02 = float(m[0, 2]); mat_msg.m03 = float(m[0, 3])
+    mat_msg.m10 = float(m[1, 0]); mat_msg.m11 = float(m[1, 1]); mat_msg.m12 = float(m[1, 2]); mat_msg.m13 = float(m[1, 3])
+    mat_msg.m20 = float(m[2, 0]); mat_msg.m21 = float(m[2, 1]); mat_msg.m22 = float(m[2, 2]); mat_msg.m23 = float(m[2, 3])
+    mat_msg.m30 = float(m[3, 0]); mat_msg.m31 = float(m[3, 1]); mat_msg.m32 = float(m[3, 2]); mat_msg.m33 = float(m[3, 3])
+
+
+def build_popup_headlight_rig(
+    kn5: Ac1Kn5,
+    ksanim: Optional[Ac1KsAnim],
+    target_frames: int = 22,
+) -> Optional[PopupLightsRig]:
+    """Convert AC1 `animations/lights.ksanim` pop-up headlight tracks into official AC EVO
+    exterior bone entries + `<car_id>_ext_lights.animation` (matching ks_ferrari_288_gto & ks_mazda_rx7_fd).
+    """
+    if ksanim is None or not ksanim.tracks or not kn5.nodes:
+        return None
+
+    # Map KN5 nodes by uppercase name (first transform/dummy node wins)
+    node_idx_by_upper: Dict[str, int] = {}
+    for ni, nd in enumerate(kn5.nodes):
+        nu = nd.name.upper()
+        if nu not in node_idx_by_upper or (nd.node_type == 1 and kn5.nodes[node_idx_by_upper[nu]].node_type != 1):
+            node_idx_by_upper[nu] = ni
+
+    def _ancestors_upper(ni: int) -> List[str]:
+        out_a: List[str] = []
+        cur = ni
+        seen: Set[int] = set()
+        while 0 <= cur < len(kn5.nodes) and cur not in seen:
+            seen.add(cur)
+            out_a.append(kn5.nodes[cur].name.upper())
+            cur = kn5.nodes[cur].parent_idx
+        out_a.reverse()
+        return out_a
+
+    def _has_exterior_renderable_descendant(ni: int) -> bool:
+        stack = [ni]
+        seen: Set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen or cur < 0 or cur >= len(kn5.nodes):
+                continue
+            seen.add(cur)
+            nd = kn5.nodes[cur]
+            if nd.mesh_idx >= 0 and nd.mesh_idx < len(kn5.meshes):
+                km = kn5.meshes[nd.mesh_idx]
+                if km.visible and km.renderable and len(km.positions) >= 3 and len(km.indices) >= 3:
+                    return True
+            stack.extend(nd.children)
+        return False
+
+    # 1. Identify exterior moving pop-up headlight nodes present in both ksanim & KN5
+    moving_nodes: Set[int] = set()
+    candidate_nodes: Set[int] = set()
+    for t_up, track in ksanim.tracks.items():
+        if t_up not in node_idx_by_upper or len(track.frames) < 2:
+            continue
+        ni = node_idx_by_upper[t_up]
+        anc = _ancestors_upper(ni)
+        if any(bad in tok for tok in anc for bad in _POPUP_FORBIDDEN_ANCESTORS):
+            continue
+        if any(bad in t_up for bad in _POPUP_FORBIDDEN_SELF) and not any(k in t_up for k in ("LIGHT", "HEAD", "POPUP", "LAMP", "HL_")):
+            continue
+        if not _has_exterior_renderable_descendant(ni):
+            continue
+        candidate_nodes.add(ni)
+        diff = float(np.max(np.abs(track.frames - track.frames[0:1])))
+        if diff > 0.015:
+            moving_nodes.add(ni)
+
+    if not moving_nodes:
+        return None
+
+    # Include any candidate ancestor that is ALSO in ksanim (for nested chains like HEADLIGHT_L -> HEADLIGHT_L1)
+    selected_nodes: Set[int] = set(moving_nodes)
+    for ni in list(moving_nodes):
+        cur = kn5.nodes[ni].parent_idx
+        seen: Set[int] = set()
+        while 0 <= cur < len(kn5.nodes) and cur not in seen:
+            seen.add(cur)
+            if cur in candidate_nodes:
+                selected_nodes.add(cur)
+            cur = kn5.nodes[cur].parent_idx
+
+    # Sort parent-before-child by tree depth
+    def _depth(ni: int) -> int:
+        return len(_ancestors_upper(ni))
+
+    ordered_nodes = sorted(selected_nodes, key=_depth)
+    rig = PopupLightsRig()
+
+    AnimationData = get_message_class("AnimationData")
+    ad = AnimationData()
+    if hasattr(ad, "importSettings"):
+        ad.importSettings.framesPerSecond = 30.0
+    tk = ad.takes.add()
+    tk.name = "Take 001"
+    tk.framesPerSecond = 30.0
+
+    # Track 0: CAR_BODY identity (matching official ks_ferrari_288_gto & ks_mazda_rx7_fd!)
+    ident = np.eye(4, dtype=np.float32)
+    tr_body = tk.tracks.add()
+    tr_body.bone = "CAR_BODY"
+    for _ in range(target_frames):
+        _write_matrix_msg(tr_body.frames.add(), ident)
+
+    for ni in ordered_nodes:
+        nd = kn5.nodes[ni]
+        nu = nd.name.upper()
+        track = ksanim.tracks[nu]
+
+        # Check whether direct KN5 parent is also a selected pop-up bone
+        p_idx = nd.parent_idx
+        if 0 <= p_idx < len(kn5.nodes) and p_idx in selected_nodes:
+            parent_bone = kn5.nodes[p_idx].name
+            bind_local = nd.local_matrix.astype(np.float32)
+            raw_frames = track.frames.astype(np.float32)
+        else:
+            parent_bone = "CAR_BODY"
+            bind_local = nd.world_matrix.astype(np.float32)
+            # Fold any non-identity static KN5 parent wrapper into frame matrices
+            if 0 <= p_idx < len(kn5.nodes):
+                p_world = kn5.nodes[p_idx].world_matrix.astype(np.float32)
+                raw_frames = np.einsum("nij,jk->nik", track.frames.astype(np.float32), p_world)
+            else:
+                raw_frames = track.frames.astype(np.float32)
+
+        # Ensure frame 0 matches closed KN5 bind pose (reverse if ksanim was authored open->closed)
+        d0 = float(np.max(np.abs(raw_frames[0] - bind_local)))
+        d1 = float(np.max(np.abs(raw_frames[-1] - bind_local)))
+        if d1 + 0.05 < d0:
+            raw_frames = raw_frames[::-1].copy()
+
+        # Resample cleanly to target_frames (22 frames @ 30fps, speed_multiplier=2 -> crisp 0.37s pop-up)
+        n_src = len(raw_frames)
+        sample_idx = np.round(np.linspace(0, n_src - 1, target_frames)).astype(int)
+        sampled = raw_frames[sample_idx]
+        # Snap frame 0 exactly to bind pose if nearly identical to prevent micro-pop when closed
+        if float(np.max(np.abs(sampled[0] - bind_local))) < 0.03:
+            sampled[0] = bind_local
+
+        rig.bones.append((nd.name, parent_bone, bind_local))
+        rig.bone_name_map[nu] = nd.name
+
+        tr = tk.tracks.add()
+        tr.bone = nd.name
+        for fi in range(target_frames):
+            _write_matrix_msg(tr.frames.add(), sampled[fi])
+
+    rig.animation_bytes = ad.SerializeToString()
+    return rig

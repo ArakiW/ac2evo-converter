@@ -561,6 +561,129 @@ def parse_int_str(val: Optional[str], default: int = 0) -> int:
 
 
 @dataclass
+class Ac1KsAnimTrack:
+    node_name: str
+    frames: np.ndarray  # (N, 4, 4) float32 row-vector local transform matrices
+
+
+@dataclass
+class Ac1KsAnim:
+    path: Path
+    version: int
+    tracks: Dict[str, Ac1KsAnimTrack] = field(default_factory=dict)  # node_name_upper -> track
+
+
+def _quat_pos_scale_to_row_mat(
+    qx: float, qy: float, qz: float, qw: float,
+    px: float, py: float, pz: float,
+    sx: float, sy: float, sz: float,
+) -> np.ndarray:
+    """Convert AC1 ksanim v2 (quat xyzw, pos xyz, scale xyz) into a 4x4 row-vector matrix.
+
+    Verified bit-exact against AC1 KN5 local_matrix (512TR LIGHT_L) and official AC EVO
+    ks_mazda_rx7_fd / ks_ferrari_288_gto ext_lights.animation frames.
+    """
+    n = (qx * qx + qy * qy + qz * qz + qw * qw) ** 0.5
+    if n > 1e-8:
+        qx, qy, qz, qw = qx / n, qy / n, qz / n, qw / n
+    else:
+        qx, qy, qz, qw = 0.0, 0.0, 0.0, 1.0
+    m = np.eye(4, dtype=np.float32)
+    m[0, 0] = (1.0 - 2.0 * (qy * qy + qz * qz)) * sx
+    m[0, 1] = (2.0 * (qx * qy + qz * qw)) * sx
+    m[0, 2] = (2.0 * (qx * qz - qy * qw)) * sx
+    m[1, 0] = (2.0 * (qx * qy - qz * qw)) * sy
+    m[1, 1] = (1.0 - 2.0 * (qx * qx + qz * qz)) * sy
+    m[1, 2] = (2.0 * (qy * qz + qx * qw)) * sy
+    m[2, 0] = (2.0 * (qx * qz + qy * qw)) * sz
+    m[2, 1] = (2.0 * (qy * qz - qx * qw)) * sz
+    m[2, 2] = (1.0 - 2.0 * (qx * qx + qy * qy)) * sz
+    m[3, 0], m[3, 1], m[3, 2] = px, py, pz
+    return m
+
+
+def parse_ksanim_file(ksanim_path: Path | str) -> Ac1KsAnim:
+    """Parse an AC1 binary `.ksanim` animation file (v1 4x4 matrices or v2 quat+pos+scale)."""
+    path = Path(ksanim_path)
+    buf = path.read_bytes()
+    if len(buf) < 8:
+        raise Ac1ReadError(f"{path.name}: ksanim file too small")
+    ver, n_nodes = struct.unpack_from("<ii", buf, 0)
+    if ver not in (1, 2) or n_nodes < 0 or n_nodes > 4096:
+        raise Ac1ReadError(f"{path.name}: unsupported ksanim header (ver={ver}, nodes={n_nodes})")
+
+    pos = 8
+    size = len(buf)
+    anim = Ac1KsAnim(path=path, version=ver)
+    for _ in range(n_nodes):
+        if pos + 8 > size:
+            break
+        nlen = struct.unpack_from("<I", buf, pos)[0]
+        pos += 4
+        if nlen > 4096 or pos + nlen + 4 > size:
+            break
+        name = buf[pos : pos + nlen].decode("utf-8", errors="replace")
+        pos += nlen
+        nframes = struct.unpack_from("<i", buf, pos)[0]
+        pos += 4
+        if nframes <= 0 or nframes > 100000:
+            break
+        if ver == 1:
+            need = nframes * 64
+            if pos + need > size:
+                break
+            raw = np.frombuffer(buf, dtype=np.float32, count=nframes * 16, offset=pos).reshape(nframes, 4, 4).copy()
+            pos += need
+            frames = raw
+        else:
+            need = nframes * 40
+            if pos + need > size:
+                break
+            vals = np.frombuffer(buf, dtype=np.float32, count=nframes * 10, offset=pos).reshape(nframes, 10)
+            pos += need
+            frames = np.empty((nframes, 4, 4), dtype=np.float32)
+            for fi in range(nframes):
+                qx, qy, qz, qw, px, py, pz, sx, sy, sz = (float(x) for x in vals[fi])
+                frames[fi] = _quat_pos_scale_to_row_mat(qx, qy, qz, qw, px, py, pz, sx, sy, sz)
+        if np.all(np.isfinite(frames)):
+            anim.tracks[name.upper()] = Ac1KsAnimTrack(node_name=name, frames=frames)
+    return anim
+
+
+def discover_popup_lights_ksanim(
+    car_dir: Path,
+    lights_ini: Optional[Dict[str, Dict[str, str]]] = None,
+) -> Optional[Ac1KsAnim]:
+    """Locate and parse an AC1 car's pop-up headlight `.ksanim` (from lights.ini or animations/lights.ksanim)."""
+    anim_dir = car_dir / "animations"
+    if not anim_dir.is_dir():
+        return None
+    candidates: List[Path] = []
+    if lights_ini:
+        for sec_k, sec in lights_ini.items():
+            if sec_k.upper().startswith("LIGHT_ANIMATION"):
+                fn = (sec.get("FILE") or "").strip()
+                if fn:
+                    candidates.append(anim_dir / fn)
+                    candidates.append(car_dir / fn)
+    candidates.extend([anim_dir / "lights.ksanim", anim_dir / "car_lights.ksanim"])
+    seen: set[str] = set()
+    for p in candidates:
+        key = str(p).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if p.is_file():
+            try:
+                parsed = parse_ksanim_file(p)
+                if parsed.tracks:
+                    return parsed
+            except Exception:
+                continue
+    return None
+
+
+@dataclass
 class Ac1CarPackage:
     car_id: str
     root_dir: Path
@@ -574,6 +697,7 @@ class Ac1CarPackage:
     skin_textures: Dict[str, bytes]        # lowercased texture filename -> bytes
     body_shadow_png: Optional[bytes]
     preview_image: Optional[bytes]
+    popup_lights_anim: Optional[Ac1KsAnim] = None
     warnings: List[str] = field(default_factory=list)
 
     def get_ini(self, filename: str) -> Dict[str, Dict[str, str]]:
@@ -743,6 +867,13 @@ def load_ac1_car(source_path: Path | str, skin_name: Optional[str] = None, max_l
             body_shadow_png = cand.read_bytes()
             break
 
+    lights_ini_dict = (
+        parse_ini(data_files["lights.ini"].decode("utf-8", errors="replace"))
+        if "lights.ini" in data_files
+        else {}
+    )
+    popup_lights_anim = discover_popup_lights_ksanim(car_dir, lights_ini_dict)
+
     return Ac1CarPackage(
         car_id=car_id,
         root_dir=car_dir,
@@ -756,5 +887,6 @@ def load_ac1_car(source_path: Path | str, skin_name: Optional[str] = None, max_l
         skin_textures=skin_textures,
         body_shadow_png=body_shadow_png,
         preview_image=preview_image,
+        popup_lights_anim=popup_lights_anim,
         warnings=warnings,
     )

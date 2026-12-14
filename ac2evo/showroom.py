@@ -1,12 +1,13 @@
-"""Real-time 3D Showroom geometry, PBR material, wheel-hub & texture extractor for ac2evo Studio.
+"""Real-time 3D Showroom geometry, PBR material, wheel-hub, pop-up & GPU texture extractor for ac2evo Studio.
 
-Builds compact zero-copy binary WebGL2 scene packages from:
-  1. Installed AC EVO 0.10.0 `.kspkg` car mods (exterior + interior + 4 wheel hubs + rims + official tyres)
-  2. Unconverted local AC1 car folders (`.kn5` + skin overrides) for instant pre-conversion 3D preview
+Builds compact zero-copy binary OpenGL 3.3 Core scene packages from:
+  1. Installed AC EVO 0.10.0 `.kspkg` car mods (converter mods AND native/custom EVO mods like BC7 + custom tyres)
+  2. Unconverted local AC1 car folders (`.kn5` + skin overrides + `lights.ksanim` pop-ups) for instant 3D preview
 """
 from __future__ import annotations
 
 import io
+import json
 import math
 import re
 import struct
@@ -15,17 +16,26 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 from PIL import Image
 
-from .ac1_reader import Ac1Kn5, Ac1Material, Ac1Mesh, EncryptedModError, parse_ini, parse_kn5_file
+from .ac1_reader import (
+    Ac1Kn5,
+    Ac1Material,
+    Ac1Mesh,
+    EncryptedModError,
+    discover_popup_lights_ksanim,
+    parse_float_str,
+    parse_ini,
+    parse_kn5_file,
+)
 from .kspkg import KsPkgReader
 from .proto_loader import get_message_class
 from .sdk_bridge import AceEnvironment, detect_environment
-from .texture_converter import _open_image_fast
-from .workshop import _decode_texture_to_png_bytes, _find_car_root
+from .texture_converter import TILE_BYTES, _open_image_fast
+from .workshop import _find_car_root
 
 
 @dataclass
@@ -33,14 +43,16 @@ class ShowroomScene:
     key: str
     manifest: Dict[str, Any]
     mesh_blob: bytes
-    # Lazy texture decoders: list of (kind, payload) where payload yields PNG bytes
+    # Lazy texture decoders: list of (kind, payload)
     texture_sources: List[Tuple[str, Any]] = field(default_factory=list)
     texture_cache: Dict[int, bytes] = field(default_factory=dict)
+    # Fast GPU-ready cache: idx -> (w, h, fmt_tag, raw_bytes)
+    gpu_texture_cache: Dict[int, Tuple[int, int, str, bytes]] = field(default_factory=dict)
     created_at: float = field(default_factory=time.monotonic)
 
 
 class ShowroomCache:
-    """Thread-safe bounded LRU cache of extracted 3D scenes & decoded PNG textures."""
+    """Thread-safe bounded LRU cache of extracted 3D scenes & decoded textures."""
 
     def __init__(self, max_scenes: int = 4) -> None:
         self._max = max_scenes
@@ -68,82 +80,300 @@ class ShowroomCache:
                 self._scenes.pop(k, None)
 
 
-def _decode_texture_pil(kr: KsPkgReader, tex_path: str, max_dim: int = 512) -> Optional[Image.Image]:
-    png = _decode_texture_to_png_bytes(kr, tex_path, max_dim=max_dim)
-    if not png:
-        return None
-    try:
-        return Image.open(io.BytesIO(png)).convert("RGBA")
-    except Exception:
-        return None
+# ---------------------------------------------------------------------------
+# Fast Direct AC EVO .texture + .texturemips Untiler (RGBA8 / BGRA8 / Float16 / BC1 / BC3 / BC4 / BC5 / BC7)
+# ---------------------------------------------------------------------------
+
+# AC EVO PixelFormat -> (kind, bytes_per_pixel_or_block, default_tile_w, default_tile_h, gl_tag)
+_EVO_TEX_SPECS: Dict[int, Tuple[str, int, int, int, str]] = {
+    2:  ("rgba", 4, 128, 128, "RGBA"),
+    3:  ("rgba", 4, 128, 128, "RGBA"),
+    5:  ("bgra", 4, 128, 128, "BGRA"),
+    6:  ("bgra", 4, 128, 128, "BGRA"),
+    9:  ("f16",  8, 128,  64, "RGBA"),   # R16G16B16A16Float -> tonemapped RGBA8
+    12: ("bc",   8, 512, 256, "BC1"),
+    13: ("bc",   8, 512, 256, "BC1"),
+    16: ("bc",  16, 256, 256, "BC3"),
+    17: ("bc",  16, 256, 256, "BC3"),
+    27: ("bc",   8, 512, 256, "BC4"),
+    33: ("bc",  16, 256, 256, "BC7"),
+    34: ("bc",  16, 256, 256, "BC7"),
+    35: ("bc",  16, 256, 256, "BC5"),
+}
 
 
-def _decode_evo_texture_with_opacity(
-    pkg_path: Path,
-    base_tex_path: str,
-    opacity_tex_path: str,
-    env: AceEnvironment,
-    max_dim: int = 512,
-) -> Optional[bytes]:
-    """Decode AC EVO BaseColor .texture (+ optional Base_OpacityMap alpha) to compact PNG bytes."""
+def _untile_evo_texture_mip(
+    kr: KsPkgReader,
+    tex_path: str,
+    max_dim: int = 1024,
+) -> Optional[Tuple[int, int, str, bytes]]:
+    """Fast direct untiler for AC EVO `.texture` + `.texturemips` -> (w, h, fmt_tag, tight_bytes).
+
+    Picks the highest-resolution mip <= max_dim directly from the mip chain (avoiding CPU resize
+    and PNG encode/decode overhead). Supports native GPU BC1/BC3/BC4/BC5/BC7 + RGBA8/BGRA8/F16.
+    """
+    mips_path = tex_path + "mips"
+    if not kr.has(tex_path) or not kr.has(mips_path):
+        return None
     try:
-        get_message_class("TextureMetadata", env.sdk_editor_exe or env.evo_game_exe)
-        kr = KsPkgReader(pkg_path)
-        img = _decode_texture_pil(kr, base_tex_path, max_dim=max_dim) if base_tex_path else None
-        if img is None and env.evo_content_kspkg and env.evo_content_kspkg.is_file() and base_tex_path:
-            kr_evo = KsPkgReader(env.evo_content_kspkg)
-            img = _decode_texture_pil(kr_evo, base_tex_path, max_dim=max_dim)
-        if img is None:
+        TM = get_message_class("TextureMetadata")
+        tm = TM()
+        tm.ParseFromString(kr.read_bytes(tex_path))
+        spec = _EVO_TEX_SPECS.get(int(tm.format))
+        if spec is None:
+            return None
+        kind, bpb, def_tw, def_th, gl_tag = spec
+
+        w0, h0 = int(tm.width), int(tm.height)
+        n_mips = max(1, int(tm.mipLevels))
+        if w0 < 1 or h0 < 1 or w0 > 16384 or h0 > 16384:
             return None
 
-        if opacity_tex_path:
-            op = _decode_texture_pil(kr, opacity_tex_path, max_dim=max_dim)
-            if op is not None:
-                if op.size != img.size:
-                    op = op.resize(img.size, Image.Resampling.BILINEAR)
-                r_ch = op.split()[0]
-                img.putalpha(r_ch)
+        ti = tm.tilingInfo
+        offsets = list(ti.tileOffsetForSubresource) if tm.isTiled else []
 
-        bio = io.BytesIO()
-        img.save(bio, format="PNG", optimize=True)
-        return bio.getvalue()
+        # Pick the best mip <= max_dim (for compressed BCn, keep >= 4x4)
+        mip_idx = 0
+        mw, mh = w0, h0
+        if tm.isTiled and offsets:
+            while mip_idx + 1 < min(n_mips, len(offsets)) and max(mw, mh) > max_dim:
+                nw, nh = max(1, mw // 2), max(1, mh // 2)
+                if kind == "bc" and (nw < 4 or nh < 4):
+                    break
+                mw, mh = nw, nh
+                mip_idx += 1
+
+        raw = kr.read_bytes(mips_path)
+
+        if kind in ("rgba", "bgra", "f16"):
+            if tm.isTiled:
+                tw = int(ti.tileWidthInTexels) or def_tw
+                th = int(ti.tileHeightInTexels) or def_th
+                t0_off = int(offsets[mip_idx]) if mip_idx < len(offsets) else 0
+                tx_cnt = max(1, (mw + tw - 1) // tw)
+                ty_cnt = max(1, (mh + th - 1) // th)
+                if kind == "f16":
+                    dst = np.zeros((mh, mw, 4), dtype=np.float16)
+                    elem_bytes = 8
+                else:
+                    dst = np.zeros((mh, mw, 4), dtype=np.uint8)
+                    elem_bytes = 4
+                tile_bytes = th * tw * elem_bytes
+                idx = t0_off
+                for ty in range(ty_cnt):
+                    y0 = ty * th
+                    y1 = min(mh, y0 + th)
+                    rh = y1 - y0
+                    for tx in range(tx_cnt):
+                        x0 = tx * tw
+                        x1 = min(mw, x0 + tw)
+                        rw = x1 - x0
+                        off = idx * TILE_BYTES
+                        idx += 1
+                        if off + tile_bytes > len(raw):
+                            return None
+                        if kind == "f16":
+                            tile = np.frombuffer(raw, dtype=np.float16, count=th * tw * 4, offset=off).reshape(th, tw, 4)
+                        else:
+                            tile = np.frombuffer(raw, dtype=np.uint8, count=tile_bytes, offset=off).reshape(th, tw, 4)
+                        dst[y0:y1, x0:x1, :] = tile[:rh, :rw, :]
+            else:
+                src_row = mw * bpb
+                row_stride = (src_row + 255) & ~255
+                if len(raw) < row_stride * mh:
+                    return None
+                if kind == "f16":
+                    rows = np.frombuffer(raw, dtype=np.uint8, count=row_stride * mh).reshape(mh, row_stride)[:, :src_row]
+                    dst = np.frombuffer(np.ascontiguousarray(rows).tobytes(), dtype=np.float16).reshape(mh, mw, 4)
+                else:
+                    dst = np.frombuffer(raw, dtype=np.uint8, count=row_stride * mh).reshape(mh, row_stride)[:, :src_row].reshape(mh, mw, 4)
+
+            if kind == "f16":
+                f = np.nan_to_num(dst.astype(np.float32), nan=0.0, posinf=1.0, neginf=0.0)
+                f = np.clip(f / (1.0 + np.maximum(f, 0.0)), 0.0, 1.0)
+                rgba_u8 = np.ascontiguousarray((f ** (1.0 / 2.2) * 255.0).astype(np.uint8))
+                rgba_u8[:, :, 3] = 255
+                return (mw, mh, "RGBA", rgba_u8.tobytes())
+
+            # Downsample oversized untiled/single-mip RGBA/BGRA cleanly
+            if max(mw, mh) > max_dim:
+                arr = np.ascontiguousarray(dst[:, :, [2, 1, 0, 3]] if kind == "bgra" else dst)
+                im = Image.fromarray(arr, mode="RGBA")
+                im.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
+                return (im.width, im.height, "RGBA", im.tobytes("raw", "RGBA", 0, 1))
+            return (mw, mh, gl_tag, np.ascontiguousarray(dst).tobytes())
+
+        # Block-compressed BC1 / BC3 / BC4 / BC5 / BC7 -> untile tight block array directly for glCompressedTexImage2D!
+        bw = max(1, (mw + 3) // 4)
+        bh = max(1, (mh + 3) // 4)
+        if tm.isTiled:
+            tw = int(ti.tileWidthInTexels) or def_tw
+            th = int(ti.tileHeightInTexels) or def_th
+            tbw = max(1, tw // 4)
+            tbh = max(1, th // 4)
+            t0_off = int(offsets[mip_idx]) if mip_idx < len(offsets) else 0
+            tx_cnt = max(1, (bw + tbw - 1) // tbw)
+            ty_cnt = max(1, (bh + tbh - 1) // tbh)
+            dst = np.zeros((bh, bw, bpb), dtype=np.uint8)
+            tile_bytes = tbh * tbw * bpb
+            idx = t0_off
+            for ty in range(ty_cnt):
+                by0 = ty * tbh
+                by1 = min(bh, by0 + tbh)
+                rbh = by1 - by0
+                for tx in range(tx_cnt):
+                    bx0 = tx * tbw
+                    bx1 = min(bw, bx0 + tbw)
+                    rbw = bx1 - bx0
+                    off = idx * TILE_BYTES
+                    idx += 1
+                    if off + tile_bytes > len(raw):
+                        return None
+                    tile = np.frombuffer(raw, dtype=np.uint8, count=tile_bytes, offset=off).reshape(tbh, tbw, bpb)
+                    dst[by0:by1, bx0:bx1, :] = tile[:rbh, :rbw, :]
+            tight = dst.tobytes()
+        else:
+            src_row = bw * bpb
+            row_stride = (src_row + 255) & ~255
+            if len(raw) < row_stride * bh:
+                return None
+            tight = np.ascontiguousarray(
+                np.frombuffer(raw, dtype=np.uint8, count=row_stride * bh).reshape(bh, row_stride)[:, :src_row]
+            ).tobytes()
+        return (mw, mh, gl_tag, tight)
     except Exception:
         return None
 
 
-def _decode_raw_image_bytes_to_png(raw: bytes, max_dim: int = 512) -> Optional[bytes]:
+def _gpu_tex_to_pil_rgba(w: int, h: int, gl_tag: str, data: bytes) -> Optional[Image.Image]:
+    """Decode an untiled GPU texture buffer into a PIL RGBA Image (used for opacity compositing & PNG fallback)."""
     try:
-        img = _open_image_fast(raw, target_max_dim=max_dim).convert("RGBA")
-        if max(img.width, img.height) > max_dim:
-            img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-        bio = io.BytesIO()
-        img.save(bio, format="PNG", optimize=True)
-        return bio.getvalue()
+        if gl_tag == "RGBA":
+            return Image.frombytes("RGBA", (w, h), data)
+        if gl_tag == "BGRA":
+            arr = np.frombuffer(data, dtype=np.uint8).reshape(h, w, 4)
+            return Image.fromarray(np.ascontiguousarray(arr[:, :, [2, 1, 0, 3]]), mode="RGBA")
+        fourcc_map = {"BC1": b"DXT1", "BC3": b"DXT5", "BC4": b"ATI1", "BC5": b"ATI2"}
+        if gl_tag in fourcc_map:
+            dds_hdr = bytearray(128)
+            dds_hdr[0:4] = b"DDS "
+            struct.pack_into("<IIIIIII", dds_hdr, 4, 124, 0x00081007, h, w, len(data), 0, 1)
+            struct.pack_into("<II4sIIIII", dds_hdr, 76, 32, 0x4, fourcc_map[gl_tag], 0, 0, 0, 0, 0)
+            struct.pack_into("<I", dds_hdr, 108, 0x1000)
+            return Image.open(io.BytesIO(bytes(dds_hdr) + data)).convert("RGBA")
+        if gl_tag == "BC7":
+            # DX10 DDS header for BC7 (DXGI_FORMAT_BC7_UNORM = 98) — Pillow 10+ decodes BC7!
+            dds_hdr = bytearray(148)
+            dds_hdr[0:4] = b"DDS "
+            struct.pack_into("<IIIIIII", dds_hdr, 4, 124, 0x00081007, h, w, len(data), 0, 1)
+            struct.pack_into("<II4sIIIII", dds_hdr, 76, 32, 0x4, b"DX10", 0, 0, 0, 0, 0)
+            struct.pack_into("<I", dds_hdr, 108, 0x1000)
+            struct.pack_into("<5I", dds_hdr, 128, 98, 3, 0, 1, 0)
+            return Image.open(io.BytesIO(bytes(dds_hdr) + data)).convert("RGBA")
     except Exception:
         return None
+    return None
+
+
+def decode_showroom_texture_gpu(
+    scene: ShowroomScene,
+    idx: int,
+    env: AceEnvironment,
+    kr_pool: Optional[Dict[str, KsPkgReader]] = None,
+    max_dim: int = 1024,
+) -> Optional[Tuple[int, int, str, bytes]]:
+    """Fast GPU-ready texture decoder (reuses open KsPkgReaders; zero PNG roundtrip; native GPU BC7/BC1/BC3!)."""
+    if idx < 0 or idx >= len(scene.texture_sources):
+        return None
+    cached = scene.gpu_texture_cache.get(idx)
+    if cached is not None:
+        return cached
+
+    def _get_kr(p: Path) -> Optional[KsPkgReader]:
+        key = str(p).lower()
+        if kr_pool is not None and key in kr_pool:
+            return kr_pool[key]
+        if not p.is_file():
+            return None
+        kr_obj = KsPkgReader(p)
+        if kr_pool is not None:
+            kr_pool[key] = kr_obj
+        return kr_obj
+
+    kind, payload = scene.texture_sources[idx]
+    res: Optional[Tuple[int, int, str, bytes]] = None
+    try:
+        if kind == "evo":
+            pkg_path, base_tex, op_tex = payload
+            get_message_class("TextureMetadata", env.sdk_editor_exe or env.evo_game_exe)
+            kr = _get_kr(Path(pkg_path))
+            base_gpu = _untile_evo_texture_mip(kr, base_tex, max_dim=max_dim) if (kr and base_tex) else None
+            if base_gpu is None and env.evo_content_kspkg and env.evo_content_kspkg.is_file() and base_tex:
+                kr_evo = _get_kr(env.evo_content_kspkg)
+                base_gpu = _untile_evo_texture_mip(kr_evo, base_tex, max_dim=max_dim) if kr_evo else None
+            if base_gpu is None:
+                return None
+
+            if op_tex:
+                op_gpu = _untile_evo_texture_mip(kr, op_tex, max_dim=max_dim) if kr else None
+                if op_gpu is None and env.evo_content_kspkg and env.evo_content_kspkg.is_file():
+                    kr_evo = _get_kr(env.evo_content_kspkg)
+                    op_gpu = _untile_evo_texture_mip(kr_evo, op_tex, max_dim=max_dim) if kr_evo else None
+                if op_gpu is not None:
+                    base_im = _gpu_tex_to_pil_rgba(*base_gpu)
+                    op_im = _gpu_tex_to_pil_rgba(*op_gpu)
+                    if base_im is not None and op_im is not None:
+                        if op_im.size != base_im.size:
+                            op_im = op_im.resize(base_im.size, Image.Resampling.BILINEAR)
+                        base_im.putalpha(op_im.split()[0])
+                        res = (base_im.width, base_im.height, "RGBA", base_im.tobytes("raw", "RGBA", 0, 1))
+            if res is None:
+                res = base_gpu
+        elif kind == "raw":
+            im = _open_image_fast(payload, target_max_dim=max_dim).convert("RGBA")
+            if max(im.width, im.height) > max_dim:
+                im.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
+            res = (im.width, im.height, "RGBA", im.tobytes("raw", "RGBA", 0, 1))
+        elif kind == "file":
+            p = Path(payload)
+            if p.is_file():
+                im = _open_image_fast(p.read_bytes(), target_max_dim=max_dim).convert("RGBA")
+                if max(im.width, im.height) > max_dim:
+                    im.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
+                res = (im.width, im.height, "RGBA", im.tobytes("raw", "RGBA", 0, 1))
+    except Exception:
+        res = None
+
+    if res is not None:
+        scene.gpu_texture_cache[idx] = res
+    return res
 
 
 def get_showroom_texture_png(scene: ShowroomScene, idx: int, env: AceEnvironment) -> Optional[bytes]:
+    """Return PNG bytes for a showroom texture index (compatibility helper)."""
     if idx < 0 or idx >= len(scene.texture_sources):
         return None
     cached = scene.texture_cache.get(idx)
     if cached is not None:
         return cached
-    kind, payload = scene.texture_sources[idx]
-    data: Optional[bytes] = None
-    if kind == "evo":
-        pkg_path, base_tex, op_tex = payload
-        data = _decode_evo_texture_with_opacity(pkg_path, base_tex, op_tex, env, max_dim=512)
-    elif kind == "raw":
-        data = _decode_raw_image_bytes_to_png(payload, max_dim=512)
-    elif kind == "file":
-        p = Path(payload)
-        if p.is_file():
-            data = _decode_raw_image_bytes_to_png(p.read_bytes(), max_dim=512)
-    if data:
-        scene.texture_cache[idx] = data
+    gpu = decode_showroom_texture_gpu(scene, idx, env, max_dim=512)
+    if gpu is None:
+        return None
+    im = _gpu_tex_to_pil_rgba(*gpu)
+    if im is None:
+        return None
+    if max(im.width, im.height) > 512:
+        im.thumbnail((512, 512), Image.Resampling.LANCZOS)
+    bio = io.BytesIO()
+    im.save(bio, format="PNG")
+    data = bio.getvalue()
+    scene.texture_cache[idx] = data
     return data
 
+
+# ---------------------------------------------------------------------------
+# Material & Light Parsing
+# ---------------------------------------------------------------------------
 
 def _classify_evo_light_role(mat_name: str, mat_type: str, md: Any) -> Tuple[str, List[float]]:
     if mat_type != "VehicleLight":
@@ -151,10 +381,10 @@ def _classify_evo_light_role(mat_name: str, mat_type: str, md: Any) -> Tuple[str
     nm = mat_name.lower()
 
     def _c(key: str, default: List[float]) -> List[float]:
-        if key in md.variables:
+        if key in md.variables and md.variables[key].WhichOneof("value") == "asVector4":
             v = md.variables[key].asVector4
             if (v.x + v.y + v.z) > 0.05:
-                return [round(float(v.x), 3), round(float(v.y), 3), round(float(v.z), 3)]
+                return [round(max(0.0, min(1.0, float(v.x))), 3), round(max(0.0, min(1.0, float(v.y))), 3), round(max(0.0, min(1.0, float(v.z))), 3)]
         return default
 
     if any(k in nm for k in ("brake", "stop")):
@@ -165,7 +395,10 @@ def _classify_evo_light_role(mat_name: str, mat_type: str, md: Any) -> Tuple[str
         return ("drl", _c("DaylightColor", [0.92, 0.96, 1.0]))
     if any(k in nm for k in ("ind", "turn", "blink")):
         return ("blink", _c("FrontIndicatorColor", [1.0, 0.42, 0.02]))
-    return ("head", _c("LowBeamColor", [1.0, 0.97, 0.90]))
+    if any(k in nm for k in ("head", "low", "high", "front", "beam")):
+        return ("head", _c("LowBeamColor", [1.0, 0.97, 0.90]))
+    # Generic VehicleLight name (e.g. native/custom EVO mods): auto-resolve front/rear via 3D Z-centroid later!
+    return ("auto", _c("LowBeamColor", [1.0, 0.97, 0.90]))
 
 
 def _parse_evo_material(
@@ -184,7 +417,7 @@ def _parse_evo_material(
         raw = kr.read_bytes(mat_path)
     elif mat_path and kr_evo is not None and kr_evo.has(mat_path):
         raw = kr_evo.read_bytes(mat_path)
-        src_pkg = kr_evo.path
+        src_pkg = kr_evo.pkg_path
 
     if raw is None:
         return {
@@ -195,6 +428,7 @@ def _parse_evo_material(
             "roughness": 0.42,
             "metalness": 0.15,
             "clearcoat": 0.0,
+            "uv_scale": [1.0, 1.0],
             "alpha_mode": "opaque",
             "double_sided": False,
             "tex_idx": None,
@@ -226,7 +460,15 @@ def _parse_evo_material(
                     ]
         return list(default)
 
-    # Prefer explicit user/paint tint if present, else Base_Basecolor / Basecolor
+    uv_scale = [1.0, 1.0]
+    for uk in ("Base_UVscale", "UVscale"):
+        if uk in md.variables and md.variables[uk].WhichOneof("value") == "asVector2":
+            v2 = md.variables[uk].asVector2
+            sx = float(v2.x) if abs(float(v2.x)) > 1e-3 else 1.0
+            sy = float(v2.y) if abs(float(v2.y)) > 1e-3 else 1.0
+            uv_scale = [round(max(0.05, min(64.0, sx)), 3), round(max(0.05, min(64.0, sy)), 3)]
+            break
+
     color = _cvar(
         ("Base_BaseColorTint", "Base_PaintColor", "colour", "Base_Basecolor", "Basecolor", "ksBaseColor"),
         (0.82, 0.84, 0.86, 1.0),
@@ -234,7 +476,6 @@ def _parse_evo_material(
 
     has_r_map = "Base_RoughnessMap" in md.resources and bool(md.resources["Base_RoughnessMap"].texture)
     has_m_map = "Base_MetalnessMap" in md.resources and bool(md.resources["Base_MetalnessMap"].texture)
-    # When a map is bound, AC EVO sets Base_Roughness=1.0 multiplier while ksRoughness stores the real scalar
     if has_r_map:
         roughness = _fvar(("ksRoughness", "Roughness", "Base_Roughness"), 0.35)
     else:
@@ -243,56 +484,89 @@ def _parse_evo_material(
         metalness = _fvar(("ksMetalness", "Metalness", "Base_Metalness"), 0.15)
     else:
         metalness = _fvar(("Base_Metalness", "ksMetalness", "Metalness"), 0.15)
-    clearcoat = _fvar(("ClearCoat_Weight", "Base_ClearCoatWeight", "ClearCoat"), 0.0)
+    clearcoat = _fvar(("Base_ClearCoat", "ClearCoat_Weight", "Base_ClearCoatWeight", "ClearCoat"), 0.0)
 
-    # Detect car paint heuristic for glossy automotive clearcoat look when not explicitly set
     lname = name.lower()
     if clearcoat <= 0.01 and any(k in lname for k in ("skin", "paint", "body", "carpaint", "livery")):
         if roughness < 0.45:
             clearcoat = 0.72
 
     base_tex = ""
-    for rk in ("Base_BaseColorMap", "txDiffuse", "Base_BaseMap"):
-        if rk in md.resources and md.resources[rk].texture:
-            base_tex = md.resources[rk].texture
-            break
+    has_base_flag = _fvar(("Base_HasBaseColorMap", "HasBaseColorMap"), 1.0)
+    if has_base_flag > 0.1:
+        for rk in ("Base_BaseColorMap", "txDiffuse", "Base_BaseMap"):
+            if rk in md.resources and md.resources[rk].texture:
+                cand_t = md.resources[rk].texture
+                if not cand_t.lower().startswith("editor\\"):
+                    base_tex = cand_t
+                    break
     op_tex = ""
-    if "Base_OpacityMap" in md.resources and md.resources["Base_OpacityMap"].texture:
-        op_tex = md.resources["Base_OpacityMap"].texture
+    if _fvar(("Base_HasOpacityMap",), 1.0) > 0.1:
+        if "Base_OpacityMap" in md.resources and md.resources["Base_OpacityMap"].texture:
+            cand_op = md.resources["Base_OpacityMap"].texture
+            if not cand_op.lower().startswith("editor\\"):
+                op_tex = cand_op
 
     tex_idx: Optional[int] = None
-    if base_tex and not base_tex.lower().startswith("editor\\"):
+    if base_tex:
         tk = (base_tex.lower(), op_tex.lower())
         if tk not in tex_map:
             tex_map[tk] = len(tex_sources)
             tex_sources.append(("evo", (src_pkg, base_tex, op_tex)))
         tex_idx = tex_map[tk]
 
-    # Alpha / glass classification
+    # Rear-view mirror chrome (prevent blinding white [1,1,1] mirror_0/1/2!)
+    is_mirror = (
+        lname in ("mirror_0", "mirror_1", "mirror_2")
+        or ("mirror" in (md.baseMaterialPath or "").lower())
+        or ("mirror" in lname and metalness >= 0.90 and roughness <= 0.06 and tex_idx is None)
+    )
+    if is_mirror:
+        color = [0.22, 0.25, 0.29, 1.0]
+        roughness = 0.05
+        metalness = 0.96
+        clearcoat = 0.0
+
+    # Opaque ceramic black window frit/border vs transparent glass/window
+    is_black_frit = (
+        blend == 0
+        and mtype not in ("VehicleGlass", "VehicleWindow")
+        and any(k in lname for k in ("blackglass", "glass_black", "black_glass", "darkglass", "glassgrid"))
+    )
+
     alpha_mode = "opaque"
-    if mtype == "VehicleGlass" or "glass" in lname and blend == 2:
+    if is_black_frit:
+        alpha_mode = "opaque"
+        color = [0.025, 0.028, 0.032, 1.0]
+        roughness = 0.08
+        metalness = 0.05
+        clearcoat = 0.85
+    elif mtype in ("VehicleGlass", "VehicleWindow") or ("glass" in lname and blend == 2):
         alpha_mode = "blend"
-        roughness = 0.06
-        metalness = 0.08
-        clearcoat = 0.9
-        op_ov = _fvar(("OpacityOverride",), 0.28)
-        color = [
-            min(0.28, color[0] * 0.45 + 0.06),
-            min(0.32, color[1] * 0.45 + 0.08),
-            min(0.36, color[2] * 0.45 + 0.10),
-            max(0.18, min(0.55, op_ov)),
-        ]
+        roughness = 0.05
+        metalness = 0.06
+        clearcoat = 0.85
+        is_light_cover = any(k in lname for k in ("lightglass", "headlight_glass", "lamp_glass", "lens"))
+        is_int_glass = (mtype == "VehicleWindow") or any(k in lname for k in ("int_", "gauge", "cluster", "dial"))
+        op_ov = _fvar(("OpacityOverride",), 0.14 if is_int_glass else 0.22)
+        if is_light_cover:
+            op_ov = min(op_ov, 0.09)
+        elif is_int_glass:
+            op_ov = min(op_ov, 0.12)
+        else:
+            op_ov = max(0.12, min(0.32, op_ov))
+        color = [0.10, 0.13, 0.16, round(op_ov, 3)]
+        tex_idx = None  # Glass tint/reflection comes cleanly from PBR Fresnel shader
     elif blend == 1 or blend == 4 or (op_tex and blend != 0):
         alpha_mode = "mask"
     elif blend == 2:
         alpha_mode = "blend"
         if color[3] > 0.92:
-            color[3] = 0.38
+            color[3] = 0.32
 
-    # Cockpit Coherent UI display screen gets dark subtle cyan-tinted instrument sheen
-    if mtype == "CoherentDisplay" or "display" in lname and "int_" in lname:
-        color = [0.06, 0.10, 0.14, 1.0]
-        roughness = 0.12
+    if mtype == "CoherentDisplay" or ("display" in lname and "int_" in lname):
+        color = [0.05, 0.08, 0.12, 1.0]
+        roughness = 0.14
         metalness = 0.1
 
     light_role, light_color = _classify_evo_light_role(name, mtype, md)
@@ -304,12 +578,261 @@ def _parse_evo_material(
         "roughness": round(max(0.04, min(0.98, roughness)), 3),
         "metalness": round(max(0.0, min(1.0, metalness)), 3),
         "clearcoat": round(max(0.0, min(1.0, clearcoat)), 3),
+        "uv_scale": uv_scale,
         "alpha_mode": alpha_mode,
         "double_sided": int(md.cullMode) == 2 or alpha_mode != "opaque",
         "tex_idx": tex_idx,
         "light_role": light_role,
         "light_color": light_color,
     }
+
+
+def _validate_batch_light_material(
+    mat_idx: int,
+    pts_world: np.ndarray,
+    tri_count: int,
+    materials: List[Dict[str, Any]],
+    light_clone_cache: Dict[Tuple[int, str], int],
+) -> int:
+    """Validate & fix VehicleLight materials per batch:
+    1) Never allow giant chassis/body meshes (>5000 tris or Z>1.35m or Y>0.80m) to glow blinding white!
+    2) Enforce front (Z > +0.20) vs rear (Z < -0.20) color sanity & resolve generic native EVO VehicleLight roles.
+    """
+    mat = materials[mat_idx]
+    role = mat.get("light_role") or ""
+    if not role or len(pts_world) < 3:
+        return mat_idx
+
+    span = pts_world.max(axis=0) - pts_world.min(axis=0)
+    is_giant_body = (tri_count > 5000) or (float(span[2]) > 1.35) or (float(span[1]) > 0.80)
+    if is_giant_body:
+        ck = (mat_idx, "disabled")
+        if ck not in light_clone_cache:
+            cloned = dict(mat)
+            cloned["light_role"] = ""
+            cloned["light_color"] = [0.0, 0.0, 0.0]
+            light_clone_cache[ck] = len(materials)
+            materials.append(cloned)
+        return light_clone_cache[ck]
+
+    cz = float(pts_world[:, 2].mean())
+    lc = mat.get("light_color") or [1.0, 0.96, 0.90]
+    nr, ng, nb = float(lc[0]), float(lc[1]), float(lc[2])
+
+    fixed_role = role
+    fixed_col = list(lc)
+    if role == "auto":
+        if cz >= 0.15:
+            fixed_role = "head"
+            fixed_col = [1.0, 0.96, 0.88] if (nr > 0.8 and ng < 0.25 and nb < 0.25) else list(lc)
+        else:
+            fixed_role = "rear"
+            fixed_col = [1.0, 0.04, 0.01]
+    elif cz < -0.20 and role in ("head", "drl"):
+        fixed_role = "rear"
+        fixed_col = [1.0, 0.04, 0.01]
+    elif cz > 0.25 and role in ("rear", "brake"):
+        fixed_role = "head"
+        fixed_col = [1.0, 0.96, 0.88]
+    elif cz > 0.25 and role in ("head", "drl") and (nr > 0.8 and ng < 0.22 and nb < 0.22):
+        # Prevent red front headlights (e.g. legacy 512TR front marker sharing headlight slot)
+        fixed_role = "blink"
+        fixed_col = [1.0, 0.36, 0.02]
+    elif cz < -0.20 and role in ("rear", "brake") and (nr > 0.7 and ng > 0.7 and nb > 0.7):
+        fixed_col = [1.0, 0.04, 0.01]
+
+    if fixed_role == role and fixed_col == list(lc):
+        return mat_idx
+
+    ck = (mat_idx, f"{fixed_role}:{fixed_col[0]:.2f},{fixed_col[1]:.2f},{fixed_col[2]:.2f}")
+    if ck not in light_clone_cache:
+        cloned = dict(mat)
+        cloned["light_role"] = fixed_role
+        cloned["light_color"] = fixed_col
+        light_clone_cache[ck] = len(materials)
+        materials.append(cloned)
+    return light_clone_cache[ck]
+
+
+# ---------------------------------------------------------------------------
+# Geometry Packing (Static + Skinned Bone-Aware Exterior Splitting)
+# ---------------------------------------------------------------------------
+
+def _mat_msg_to_np(m_msg) -> np.ndarray:
+    return np.array(
+        [
+            [m_msg.m00, m_msg.m01, m_msg.m02, m_msg.m03],
+            [m_msg.m10, m_msg.m11, m_msg.m12, m_msg.m13],
+            [m_msg.m20, m_msg.m21, m_msg.m22, m_msg.m23],
+            [m_msg.m30, m_msg.m31, m_msg.m32, m_msg.m33],
+        ],
+        dtype=np.float32,
+    )
+
+
+def _compute_world_bone_matrices(lod: Any) -> Dict[str, np.ndarray]:
+    """Compute world 4x4 row-vector bind matrix for every bone in a MeshLodData."""
+    local_map: Dict[str, np.ndarray] = {}
+    parent_map: Dict[str, str] = {}
+    for b in lod.bones:
+        bu = b.name.upper()
+        local_map[bu] = _mat_msg_to_np(b.transform)
+        parent_map[bu] = (b.parent or "").upper()
+
+    world_cache: Dict[str, np.ndarray] = {}
+
+    def _resolve(bu: str, depth: int = 0) -> np.ndarray:
+        if bu in world_cache:
+            return world_cache[bu]
+        if bu not in local_map or depth > 32:
+            return np.eye(4, dtype=np.float32)
+        par = parent_map.get(bu, "")
+        if par and par in local_map and par != bu:
+            wm = local_map[bu] @ _resolve(par, depth + 1)
+        else:
+            wm = local_map[bu].copy()
+        world_cache[bu] = wm
+        return wm
+
+    for bu in list(local_map.keys()):
+        _resolve(bu)
+    return world_cache
+
+
+def _extract_evo_popup_animations(
+    kr: KsPkgReader,
+    kr_evo: Optional[KsPkgReader],
+    actor_msg: Any,
+    lod: Any,
+    bone_world_mats: Dict[str, np.ndarray],
+) -> Dict[str, Dict[str, Any]]:
+    """Extract pop-up headlight bone animation frames from `ActorData.car.car_animations.lights`."""
+    if actor_msg is None:
+        return {}
+    try:
+        anim_list = actor_msg.car.car_animations.lights.animations
+        if not anim_list:
+            return {}
+        anim_path = anim_list[0].path
+        if not anim_path:
+            return {}
+        raw = None
+        if kr.has(anim_path):
+            raw = kr.read_bytes(anim_path)
+        elif kr_evo is not None and kr_evo.has(anim_path):
+            raw = kr_evo.read_bytes(anim_path)
+        if not raw:
+            return {}
+        AnimationData = get_message_class("AnimationData")
+        ad = AnimationData()
+        ad.ParseFromString(raw)
+        if not ad.takes:
+            return {}
+        tk = ad.takes[0]
+        tracks_by_up: Dict[str, List[np.ndarray]] = {}
+        for tr in tk.tracks:
+            if not tr.frames:
+                continue
+            bu = tr.bone.upper()
+            tracks_by_up[bu] = [_mat_msg_to_np(f) for f in tr.frames]
+
+        bone_parent = {b.name.upper(): (b.parent or "").upper() for b in lod.bones}
+        out: Dict[str, Dict[str, Any]] = {}
+        for bu, frames in tracks_by_up.items():
+            if bu == "CAR_BODY" or bu not in bone_world_mats or len(frames) < 2:
+                continue
+            # Check if this bone (or its animated ancestor) actually moves
+            diff = max(float(np.max(np.abs(fr - frames[0]))) for fr in frames)
+            par = bone_parent.get(bu, "")
+            par_moves = par in tracks_by_up and par != "CAR_BODY"
+            if diff < 0.01 and not par_moves:
+                continue
+
+            # Compose hierarchical world frame matrices (handling nested pop-up bones!)
+            n_f = len(frames)
+            sample_ids = np.round(np.linspace(0, n_f - 1, min(n_f, 22))).astype(int)
+            world_frames: List[List[float]] = []
+            for fi in sample_ids:
+                # Walk up parent chain at frame fi
+                cur = bu
+                m_acc = np.eye(4, dtype=np.float32)
+                seen: Set[str] = set()
+                while cur and cur != "CAR_BODY" and cur not in seen:
+                    seen.add(cur)
+                    if cur in tracks_by_up:
+                        tf_list = tracks_by_up[cur]
+                        f_mat = tf_list[min(int(fi), len(tf_list) - 1)]
+                    elif cur in bone_world_mats:
+                        m_acc = m_acc @ bone_world_mats[cur]
+                        break
+                    else:
+                        break
+                    m_acc = m_acc @ f_mat
+                    cur = bone_parent.get(cur, "")
+                world_frames.append([round(float(x), 5) for x in m_acc.reshape(-1)])
+
+            bind_w = bone_world_mats[bu]
+            try:
+                bind_inv = np.linalg.inv(bind_w).astype(np.float32)
+            except np.linalg.LinAlgError:
+                continue
+            out[bu] = {
+                "bone": bu,
+                "bind_inv": [round(float(x), 5) for x in bind_inv.reshape(-1)],
+                "frames": world_frames,
+            }
+        return out
+    except Exception:
+        return {}
+
+
+def _append_packed_mesh(
+    pos: np.ndarray,
+    nrm: np.ndarray,
+    uv: np.ndarray,
+    idx: np.ndarray,
+    batches: List[Dict[str, Any]],
+    part: str,
+    mesh_id: str,
+    pivot: Tuple[float, float, float],
+    blob_parts: List[bytes],
+    blob_cursor: List[int],
+    popup_anim: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    if len(pos) < 3 or len(idx) < 3 or not batches:
+        return None
+    inter = np.empty((len(pos), 8), dtype=np.float32)
+    inter[:, 0:3] = pos
+    inter[:, 3:6] = nrm
+    inter[:, 6:8] = uv
+
+    v_bytes = inter.tobytes()
+    i_bytes = idx.astype(np.uint32).tobytes()
+    v_off = blob_cursor[0]
+    blob_parts.append(v_bytes)
+    blob_cursor[0] += len(v_bytes)
+    i_off = blob_cursor[0]
+    blob_parts.append(i_bytes)
+    blob_cursor[0] += len(i_bytes)
+
+    piv_arr = np.array(pivot, dtype=np.float32)
+    bmin = pos.min(axis=0) + piv_arr
+    bmax = pos.max(axis=0) + piv_arr
+    entry: Dict[str, Any] = {
+        "id": mesh_id,
+        "part": part,
+        "pivot": [round(float(pivot[0]), 4), round(float(pivot[1]), 4), round(float(pivot[2]), 4)],
+        "v_off": v_off,
+        "v_count": int(len(pos)),
+        "i_off": i_off,
+        "i_count": int(len(idx)),
+        "bmin": [float(bmin[0]), float(bmin[1]), float(bmin[2])],
+        "bmax": [float(bmax[0]), float(bmax[1]), float(bmax[2])],
+        "batches": batches,
+    }
+    if popup_anim is not None:
+        entry["popup_anim"] = popup_anim
+    return entry
 
 
 def _pack_mesh_lod_into_blob(
@@ -320,38 +843,34 @@ def _pack_mesh_lod_into_blob(
     blob_parts: List[bytes],
     blob_cursor: List[int],
     resolve_mat_fn,
+    materials: List[Dict[str, Any]],
+    light_clone_cache: Dict[Tuple[int, str], int],
     skip_batch_names: Tuple[str, ...] = ("EXT_RIM_BLUR", "EXT_RIM_BLUR_STATIC"),
+    local_offset: Tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> Optional[Dict[str, Any]]:
     """Pack one MeshLodData into interleaved [pos3, nrm3, uv2] float32 + uint32 index stream."""
     pos_raw = np.asarray(lod.positions, dtype=np.float32)
     n_verts = len(pos_raw) // 3
     if n_verts < 3 or len(lod.indices) < 3:
         return None
-    pos = pos_raw[: n_verts * 3].reshape(n_verts, 3)
+    pos = np.nan_to_num(pos_raw[: n_verts * 3].reshape(n_verts, 3), nan=0.0, posinf=0.0, neginf=0.0)
+    if local_offset != (0.0, 0.0, 0.0):
+        pos = pos + np.array(local_offset, dtype=np.float32)
 
     nrm_raw = np.asarray(lod.normals, dtype=np.float32)
     if len(nrm_raw) >= n_verts * 3:
-        nrm = nrm_raw[: n_verts * 3].reshape(n_verts, 3)
+        nrm = np.nan_to_num(nrm_raw[: n_verts * 3].reshape(n_verts, 3), nan=0.0, posinf=0.0, neginf=0.0)
     else:
         nrm = np.tile(np.array([[0.0, 1.0, 0.0]], dtype=np.float32), (n_verts, 1))
 
     uv_raw = np.asarray(lod.texcoords, dtype=np.float32)
     if len(uv_raw) >= n_verts * 2:
-        uv = uv_raw[: n_verts * 2].reshape(n_verts, 2)
+        uv = np.nan_to_num(uv_raw[: n_verts * 2].reshape(n_verts, 2), nan=0.0, posinf=0.0, neginf=0.0)
     else:
         uv = np.zeros((n_verts, 2), dtype=np.float32)
 
     idx = np.asarray(lod.indices, dtype=np.uint32)
-
-    # Guard against NaN/Inf vertices
-    pos = np.nan_to_num(pos, nan=0.0, posinf=0.0, neginf=0.0)
-    nrm = np.nan_to_num(nrm, nan=0.0, posinf=0.0, neginf=0.0)
-    uv = np.nan_to_num(uv, nan=0.0, posinf=0.0, neginf=0.0)
-
-    interleaved = np.empty((n_verts, 8), dtype=np.float32)
-    interleaved[:, 0:3] = pos
-    interleaved[:, 3:6] = nrm
-    interleaved[:, 6:8] = uv
+    piv_arr = np.array(pivot, dtype=np.float32)
 
     batches: List[Dict[str, Any]] = []
     for bt in lod.batches:
@@ -361,6 +880,11 @@ def _pack_mesh_lod_into_blob(
         if any(sk in bnu for sk in skip_batch_names):
             continue
         mat_idx = resolve_mat_fn(bt.material or bt.name)
+        if materials[mat_idx].get("light_role"):
+            sub_idx = idx[int(bt.startIndex) : int(bt.startIndex + bt.indexCount)]
+            if len(sub_idx) >= 3:
+                sub_pts = pos[sub_idx] + piv_arr
+                mat_idx = _validate_batch_light_material(mat_idx, sub_pts, len(sub_idx) // 3, materials, light_clone_cache)
         batches.append(
             {
                 "name": bt.name,
@@ -369,50 +893,179 @@ def _pack_mesh_lod_into_blob(
                 "mat_idx": mat_idx,
             }
         )
-    if not batches:
-        return None
-
-    v_bytes = interleaved.tobytes()
-    i_bytes = idx.tobytes()
-    v_off = blob_cursor[0]
-    blob_parts.append(v_bytes)
-    blob_cursor[0] += len(v_bytes)
-    i_off = blob_cursor[0]
-    blob_parts.append(i_bytes)
-    blob_cursor[0] += len(i_bytes)
-
-    bmin = pos.min(axis=0) + np.array(pivot, dtype=np.float32)
-    bmax = pos.max(axis=0) + np.array(pivot, dtype=np.float32)
-
-    return {
-        "id": mesh_id,
-        "part": part,
-        "pivot": [round(float(pivot[0]), 4), round(float(pivot[1]), 4), round(float(pivot[2]), 4)],
-        "v_off": v_off,
-        "v_count": n_verts,
-        "i_off": i_off,
-        "i_count": int(len(idx)),
-        "bmin": [float(bmin[0]), float(bmin[1]), float(bmin[2])],
-        "bmax": [float(bmax[0]), float(bmax[1]), float(bmax[2])],
-        "batches": batches,
-    }
+    return _append_packed_mesh(pos, nrm, uv, idx, batches, part, mesh_id, pivot, blob_parts, blob_cursor)
 
 
-def _select_lod(mesh_msg: Any, max_tris_pref: int = 180000) -> Any:
+def _pack_skinned_exterior_lod(
+    lod: Any,
+    wheel_hubs: Dict[str, Tuple[float, float, float]],
+    popup_anims: Dict[str, Dict[str, Any]],
+    blob_parts: List[bytes],
+    blob_cursor: List[int],
+    resolve_mat_fn,
+    materials: List[Dict[str, Any]],
+    light_clone_cache: Dict[Tuple[int, str], int],
+) -> List[Dict[str, Any]]:
+    """Split a skinned exterior MeshLodData by bone group into static body, rotating brake discs,
+    steering calipers/knuckles, and animated pop-up headlight pods!
+    """
+    pos_raw = np.asarray(lod.positions, dtype=np.float32)
+    n_verts = len(pos_raw) // 3
+    if n_verts < 3 or len(lod.indices) < 3:
+        return []
+    pos = np.nan_to_num(pos_raw[: n_verts * 3].reshape(n_verts, 3), nan=0.0, posinf=0.0, neginf=0.0)
+    nrm_raw = np.asarray(lod.normals, dtype=np.float32)
+    nrm = (
+        np.nan_to_num(nrm_raw[: n_verts * 3].reshape(n_verts, 3), nan=0.0, posinf=0.0, neginf=0.0)
+        if len(nrm_raw) >= n_verts * 3
+        else np.tile(np.array([[0.0, 1.0, 0.0]], dtype=np.float32), (n_verts, 1))
+    )
+    uv_raw = np.asarray(lod.texcoords, dtype=np.float32)
+    uv = (
+        np.nan_to_num(uv_raw[: n_verts * 2].reshape(n_verts, 2), nan=0.0, posinf=0.0, neginf=0.0)
+        if len(uv_raw) >= n_verts * 2
+        else np.zeros((n_verts, 2), dtype=np.float32)
+    )
+    idx = np.asarray(lod.indices, dtype=np.uint32)
+
+    has_bones = bool(lod.bones) and len(lod.boneIndices) >= n_verts * 4
+    if not has_bones:
+        ent = _pack_mesh_lod_into_blob(
+            lod, "exterior", "exterior", (0.0, 0.0, 0.0), blob_parts, blob_cursor, resolve_mat_fn, materials, light_clone_cache
+        )
+        return [ent] if ent else []
+
+    v_bone = np.asarray(lod.boneIndices[: n_verts * 4], dtype=np.float32).reshape(n_verts, 4)[:, 0].astype(np.int32)
+    bone_names = [b.name.upper() for b in lod.bones]
+
+    # Detect whether this car has dedicated SUSP_* skinned verts (official & v0.15+) vs legacy HUB_* calipers (Skoda & older mods)
+    susp_has_verts: Dict[str, bool] = {}
+    for suf in ("LF", "RF", "LR", "RR"):
+        s_bi = [i for i, bn in enumerate(bone_names) if bn == f"SUSP_{suf}"]
+        susp_has_verts[suf] = bool(s_bi and int(np.sum(v_bone == s_bi[0])) > 0)
+
+    # Map each bone index -> showroom part key
+    bone_to_part: Dict[int, str] = {}
+    popup_part_meta: Dict[str, Dict[str, Any]] = {}
+    for bi, bn in enumerate(bone_names):
+        if bn in popup_anims:
+            pkey = f"popup_{bn.lower()}"
+            bone_to_part[bi] = pkey
+            popup_part_meta[pkey] = popup_anims[bn]
+            continue
+        assigned = "exterior"
+        for suf in ("LF", "RF", "LR", "RR"):
+            sl = suf.lower()
+            if bn == f"DISC_{suf}":
+                assigned = f"disc_{sl}"
+                break
+            if bn == f"SUSP_{suf}":
+                assigned = f"caliper_{sl}"
+                break
+            if bn == f"HUB_{suf}" and not susp_has_verts[suf]:
+                # Legacy / third-party EVO mod puts calipers directly on HUB_* -> let them steer with the wheel!
+                assigned = f"caliper_{sl}"
+                break
+        bone_to_part[bi] = assigned
+
+    # Partition triangles per (part_key, batch_name, mat_idx)
+    part_batches: Dict[str, List[Tuple[str, int, np.ndarray]]] = {}
+    for bt in lod.batches:
+        if bt.indexCount < 3:
+            continue
+        bnu = bt.name.upper()
+        if any(sk in bnu for sk in ("EXT_RIM_BLUR", "EXT_RIM_BLUR_STATIC")):
+            continue
+        mat_idx = resolve_mat_fn(bt.material or bt.name)
+        sub_i = idx[int(bt.startIndex) : int(bt.startIndex + bt.indexCount)]
+        n_tris = len(sub_i) // 3
+        if n_tris == 0:
+            continue
+        tris = sub_i[: n_tris * 3].reshape(n_tris, 3)
+
+        if materials[mat_idx].get("light_role"):
+            sub_pts = pos[tris.reshape(-1)]
+            mat_idx = _validate_batch_light_material(mat_idx, sub_pts, n_tris, materials, light_clone_cache)
+
+        tri_b = v_bone[tris[:, 0]]
+        uniq_b = np.unique(tri_b)
+        if len(uniq_b) == 1:
+            pk = bone_to_part.get(int(uniq_b[0]), "exterior")
+            part_batches.setdefault(pk, []).append((bt.name, mat_idx, tris))
+        else:
+            # Group by target part_key
+            by_pk: Dict[str, List[np.ndarray]] = {}
+            for bi in uniq_b:
+                pk = bone_to_part.get(int(bi), "exterior")
+                by_pk.setdefault(pk, []).append(tris[tri_b == bi])
+            for pk, tlist in by_pk.items():
+                part_batches.setdefault(pk, []).append((bt.name, mat_idx, np.concatenate(tlist, axis=0)))
+
+    entries: List[Dict[str, Any]] = []
+    for pkey, b_items in part_batches.items():
+        if pkey.startswith("disc_"):
+            pivot = wheel_hubs[pkey[5:]]
+        elif pkey.startswith("caliper_"):
+            pivot = wheel_hubs[pkey[8:]]
+        else:
+            pivot = (0.0, 0.0, 0.0)
+        piv_arr = np.array(pivot, dtype=np.float32)
+
+        # Compact unique vertices used by this part
+        all_t = np.concatenate([t for _, _, t in b_items], axis=0)
+        uniq_v, inv_all = np.unique(all_t.reshape(-1), return_inverse=True)
+        local_pos = pos[uniq_v] - piv_arr
+        local_nrm = nrm[uniq_v]
+        local_uv = uv[uniq_v]
+
+        # Skip invisible 1-tri degenerate dummy EXT_DISC batches
+        if pkey.startswith("disc_") and len(all_t) <= 2 and float(np.max(local_pos.max(axis=0) - local_pos.min(axis=0))) < 1e-3:
+            continue
+
+        new_batches: List[Dict[str, Any]] = []
+        cursor = 0
+        for bname, mat_idx, tris in b_items:
+            cnt = int(len(tris) * 3)
+            new_batches.append({"name": bname, "start": cursor, "count": cnt, "mat_idx": mat_idx})
+            cursor += cnt
+
+        ent = _append_packed_mesh(
+            local_pos,
+            local_nrm,
+            local_uv,
+            inv_all.astype(np.uint32),
+            new_batches,
+            part=pkey,
+            mesh_id=pkey,
+            pivot=pivot,
+            blob_parts=blob_parts,
+            blob_cursor=blob_cursor,
+            popup_anim=popup_part_meta.get(pkey),
+        )
+        if ent is not None:
+            entries.append(ent)
+
+    return entries
+
+
+def _select_lod(mesh_msg: Any, max_tris_pref: int = 260000) -> Any:
     if not mesh_msg.lods:
         return None
-    # Prefer LOD0 unless LOD0 is massive and a cleaner LOD1 exists
     lod0 = mesh_msg.lods[0]
     if len(lod0.indices) // 3 <= max_tris_pref or len(mesh_msg.lods) == 1:
         return lod0
     for lod in mesh_msg.lods[1:]:
-        if 5000 <= len(lod.indices) // 3 <= max_tris_pref:
+        if 8000 <= len(lod.indices) // 3 <= max_tris_pref:
             return lod
     return lod0
 
 
+# ---------------------------------------------------------------------------
+# 1. AC EVO Installed `.kspkg` Car Showroom Builder
+# ---------------------------------------------------------------------------
+
 def build_evo_car_showroom(mod_id: str, env: Optional[AceEnvironment] = None) -> ShowroomScene:
-    """Extract full 3D WebGL2 showroom scene from an installed AC EVO car `.kspkg`."""
+    """Extract full 3D OpenGL 3.3 showroom scene from an installed AC EVO car `.kspkg`."""
     env = env or detect_environment()
     pkg = env.mods_dir / f"{mod_id}.kspkg"
     if not pkg.is_file():
@@ -422,8 +1075,8 @@ def build_evo_car_showroom(mod_id: str, env: Optional[AceEnvironment] = None) ->
 
     get_message_class("MeshData", env.sdk_editor_exe or env.evo_game_exe)
     MeshData = get_message_class("MeshData")
+    ActorData = get_message_class("ActorData")
     ModContent = get_message_class("ModdedCarContentData")
-    CompatTyres = get_message_class("CompatibleTyresData")
     TyreMeshData = get_message_class("TyreMeshData")
 
     kr = KsPkgReader(pkg)
@@ -440,10 +1093,25 @@ def build_evo_car_showroom(mod_id: str, env: Optional[AceEnvironment] = None) ->
         display_name = mc.display_name or display_name
         brand = mc.brand or ""
 
+    # Parse ActorData for authoritative body/interior/rim/tyre paths + pop-up animations!
+    actor_msg = None
+    actor_path = f"{car_root}\\{cname}.actor"
+    if not kr.has(actor_path):
+        ac_cands = [e.path for e in kr.find_by_prefix(car_root) if e.path.lower().endswith(".actor")]
+        if ac_cands:
+            actor_path = ac_cands[0]
+    if kr.has(actor_path):
+        try:
+            actor_msg = ActorData()
+            actor_msg.ParseFromString(kr.read_bytes(actor_path))
+        except Exception:
+            actor_msg = None
+
     materials: List[Dict[str, Any]] = []
     mat_idx_map: Dict[str, int] = {}
     tex_map: Dict[Tuple[str, str], int] = {}
     tex_sources: List[Tuple[str, Any]] = []
+    light_clone_cache: Dict[Tuple[int, str], int] = {}
 
     def resolve_mat(mp: str) -> int:
         k = (mp or "").lower()
@@ -451,6 +1119,20 @@ def build_evo_car_showroom(mod_id: str, env: Optional[AceEnvironment] = None) ->
             mat_idx_map[k] = len(materials)
             materials.append(_parse_evo_material(kr, kr_evo, mp, pkg, tex_map, tex_sources))
         return mat_idx_map[k]
+
+    def _read_mesh_from_pkgs(mpath: str) -> Optional[Any]:
+        if not mpath:
+            return None
+        raw = None
+        if kr.has(mpath):
+            raw = kr.read_bytes(mpath)
+        elif kr_evo is not None and kr_evo.has(mpath):
+            raw = kr_evo.read_bytes(mpath)
+        if not raw:
+            return None
+        m = MeshData()
+        m.ParseFromString(raw)
+        return m
 
     blob_parts: List[bytes] = []
     blob_cursor = [0]
@@ -462,83 +1144,141 @@ def build_evo_car_showroom(mod_id: str, env: Optional[AceEnvironment] = None) ->
         "rr": (-0.82, 0.34, -1.35),
     }
 
-    # 1. Exterior mesh (+ extract real HUB_LF / RF / LR / RR wheel pivots!)
-    ext_path = f"{car_root}\\meshes\\{cname}_exterior.mesh"
+    # 1. Exterior mesh (+ real wheel pivots + skinned disc/caliper/pop-up bone splitting!)
+    ext_path = ""
+    if actor_msg is not None and actor_msg.car.base_meshes.body_mesh:
+        ext_path = actor_msg.car.base_meshes.body_mesh
+    if not ext_path or not (kr.has(ext_path) or (kr_evo and kr_evo.has(ext_path))):
+        ext_path = f"{car_root}\\meshes\\{cname}_exterior.mesh"
     if not kr.has(ext_path):
-        # Fallback for native non-AC1 mods with arbitrary mesh names
-        cands = [e.path for e in kr.find_by_prefix(f"{car_root}\\meshes\\") if e.path.lower().endswith(".mesh") and "collider" not in e.path.lower() and "rim" not in e.path.lower() and "blur" not in e.path.lower()]
+        cands = [
+            e.path
+            for e in kr.find_by_prefix(f"{car_root}\\meshes\\")
+            if e.path.lower().endswith(".mesh")
+            and not any(bad in e.path.lower() for bad in ("collider", "rim", "blur", "tyre", "tire", "interior"))
+        ]
         if cands:
             ext_path = sorted(cands, key=lambda s: ("exterior" not in s.lower(), len(s)))[0]
 
-    if kr.has(ext_path):
-        ext_m = MeshData()
-        ext_m.ParseFromString(kr.read_bytes(ext_path))
-        lod = _select_lod(ext_m, max_tris_pref=260000)
+    ext_m = _read_mesh_from_pkgs(ext_path)
+    if ext_m is not None:
+        lod = _select_lod(ext_m, max_tris_pref=420000)
         if lod is not None:
-            # Resolve hierarchical bone world positions for HUB_LF/RF/LR/RR & WHEEL_*
-            bone_pos: Dict[str, np.ndarray] = {}
-            bone_parent: Dict[str, str] = {}
-            for b in lod.bones:
-                bone_pos[b.name.upper()] = np.array([b.transform.m30, b.transform.m31, b.transform.m32], dtype=np.float32)
-                bone_parent[b.name.upper()] = b.parent.upper()
-
-            def _world_bone(bname: str) -> Optional[Tuple[float, float, float]]:
-                cur = bname.upper()
-                if cur not in bone_pos:
-                    return None
-                acc = np.zeros(3, dtype=np.float32)
-                seen = set()
-                while cur and cur in bone_pos and cur not in seen:
-                    seen.add(cur)
-                    acc += bone_pos[cur]
-                    cur = bone_parent.get(cur, "")
-                if float(np.linalg.norm(acc)) > 0.05:
-                    return (float(acc[0]), float(acc[1]), float(acc[2]))
-                return None
-
+            bone_world_mats = _compute_world_bone_matrices(lod)
             for suf in ("lf", "rf", "lr", "rr"):
-                pos_w = _world_bone(f"WHEEL_{suf.upper()}") or _world_bone(f"HUB_{suf.upper()}")
-                if pos_w is not None:
-                    wheel_hubs[suf] = pos_w
+                su = suf.upper()
+                bm = bone_world_mats.get(f"WHEEL_{su}")
+                if bm is None:
+                    bm = bone_world_mats.get(f"SUSP_{su}")
+                if bm is None:
+                    bm = bone_world_mats.get(f"HUB_{su}")
+                if bm is not None:
+                    p = bm[3, :3]
+                    if np.all(np.isfinite(p)) and float(np.linalg.norm(p)) > 0.05:
+                        wheel_hubs[suf] = (float(p[0]), float(p[1]), float(p[2]))
 
-            ent = _pack_mesh_lod_into_blob(lod, "exterior", "exterior", (0.0, 0.0, 0.0), blob_parts, blob_cursor, resolve_mat)
-            if ent:
-                mesh_entries.append(ent)
+            popup_anims = _extract_evo_popup_animations(kr, kr_evo, actor_msg, lod, bone_world_mats)
+            ext_entries = _pack_skinned_exterior_lod(
+                lod, wheel_hubs, popup_anims, blob_parts, blob_cursor, resolve_mat, materials, light_clone_cache
+            )
+            mesh_entries.extend(ext_entries)
 
     # 2. Interior mesh
-    int_path = f"{car_root}\\meshes\\{cname}_interior.mesh"
-    if kr.has(int_path):
-        int_m = MeshData()
-        int_m.ParseFromString(kr.read_bytes(int_path))
-        lod = _select_lod(int_m, max_tris_pref=160000)
+    int_path = ""
+    if actor_msg is not None and actor_msg.car.base_meshes.interior.mesh_path:
+        int_path = actor_msg.car.base_meshes.interior.mesh_path
+    if not int_path or not (kr.has(int_path) or (kr_evo and kr_evo.has(int_path))):
+        int_path = f"{car_root}\\meshes\\{cname}_interior.mesh"
+    int_m = _read_mesh_from_pkgs(int_path)
+    if int_m is not None:
+        lod = _select_lod(int_m, max_tris_pref=260000)
         if lod is not None:
-            ent = _pack_mesh_lod_into_blob(lod, "interior", "interior", (0.0, 0.0, 0.0), blob_parts, blob_cursor, resolve_mat)
+            ent = _pack_mesh_lod_into_blob(
+                lod, "interior", "interior", (0.0, 0.0, 0.0), blob_parts, blob_cursor, resolve_mat, materials, light_clone_cache
+            )
             if ent:
                 mesh_entries.append(ent)
 
-    # 3. Four wheels (rim meshes mounted at HUB pivots so they spin & steer in real time!)
+    # 3. Four wheel rims (prefer ActorData base_meshes.rim_fl..rr, fallback to {cname}_rim_{suf}.mesh)
+    actor_rim_slots = {
+        "lf": "rim_fl",
+        "rf": "rim_fr",
+        "lr": "rim_rl",
+        "rr": "rim_rr",
+    }
     for suf in ("lf", "rf", "lr", "rr"):
-        rp = f"{car_root}\\meshes\\{cname}_rim_{suf}.mesh"
-        if not kr.has(rp):
-            rp = f"{car_root}\\meshes\\{cname}_rim_lf.mesh"
-        if kr.has(rp):
-            rm = MeshData()
-            rm.ParseFromString(kr.read_bytes(rp))
-            lod = _select_lod(rm, max_tris_pref=60000)
+        rp = ""
+        r_off = (0.0, 0.0, 0.0)
+        if actor_msg is not None:
+            slot = getattr(actor_msg.car.base_meshes, actor_rim_slots[suf], None)
+            if slot and slot.mesh_path:
+                rp = slot.mesh_path
+                ap = slot.attachment_transform.position
+                r_off = (float(ap.x), float(ap.y), float(ap.z))
+        if not rp or not (kr.has(rp) or (kr_evo and kr_evo.has(rp))):
+            rp = f"{car_root}\\meshes\\{cname}_rim_{suf}.mesh"
+            if not kr.has(rp):
+                rp = f"{car_root}\\meshes\\{cname}_rim_lf.mesh"
+        rm = _read_mesh_from_pkgs(rp)
+        if rm is not None:
+            lod = _select_lod(rm, max_tris_pref=90000)
             if lod is not None:
-                ent = _pack_mesh_lod_into_blob(lod, f"wheel_{suf}", f"rim_{suf}", wheel_hubs[suf], blob_parts, blob_cursor, resolve_mat)
+                ent = _pack_mesh_lod_into_blob(
+                    lod,
+                    f"wheel_{suf}",
+                    f"rim_{suf}",
+                    wheel_hubs[suf],
+                    blob_parts,
+                    blob_cursor,
+                    resolve_mat,
+                    materials,
+                    light_clone_cache,
+                    local_offset=r_off,
+                )
                 if ent:
                     mesh_entries.append(ent)
 
-    # 4. Check if car uses real official shared AC EVO tyre meshes (from content.kspkg) rather than embedded AC1 tyre
-    if kr_evo is not None:
+    # 4. Four tyres: check ActorData base_meshes.tyre_fl..rr FIRST (handles Skoda Kodiaq GT custom tyres + official EVO tyres!),
+    #    then fallback to .tyremesh declarations.
+    actor_tyre_slots = {"lf": "tyre_fl", "rf": "tyre_fr", "lr": "tyre_rl", "rr": "tyre_rr"}
+    loaded_tyre_corners: Set[str] = set()
+    if actor_msg is not None:
+        for suf in ("lf", "rf", "lr", "rr"):
+            slot = getattr(actor_msg.car.base_meshes, actor_tyre_slots[suf], None)
+            if not slot or not slot.mesh_path or "dummy" in slot.mesh_path.lower():
+                continue
+            tm_msg = _read_mesh_from_pkgs(slot.mesh_path)
+            if tm_msg is None:
+                continue
+            lod = _select_lod(tm_msg, max_tris_pref=60000)
+            if lod is None:
+                continue
+            ap = slot.attachment_transform.position
+            t_off = (float(ap.x), float(ap.y), float(ap.z))
+            ent = _pack_mesh_lod_into_blob(
+                lod,
+                f"wheel_{suf}",
+                f"tyre_{suf}",
+                wheel_hubs[suf],
+                blob_parts,
+                blob_cursor,
+                resolve_mat,
+                materials,
+                light_clone_cache,
+                local_offset=t_off,
+            )
+            if ent:
+                mesh_entries.append(ent)
+                loaded_tyre_corners.add(suf)
+
+    if len(loaded_tyre_corners) < 4:
         tyre_paths: Dict[str, str] = {}
         for e in kr._entries.values():
             if e.path.lower().endswith(".tyremesh") and "dummy" not in e.path.lower():
                 try:
                     tm = TyreMeshData()
                     tm.ParseFromString(kr.read_bytes(e.path))
-                    if tm.mesh_path and "dummy" not in tm.mesh_path.lower() and kr_evo.has(tm.mesh_path):
+                    if tm.mesh_path and "dummy" not in tm.mesh_path.lower():
                         ln = e.path.lower()
                         if "rear" in ln or "_r" in ln:
                             tyre_paths["rear"] = tm.mesh_path
@@ -547,18 +1287,21 @@ def build_evo_car_showroom(mod_id: str, env: Optional[AceEnvironment] = None) ->
                 except Exception:
                     pass
         for suf in ("lf", "rf", "lr", "rr"):
+            if suf in loaded_tyre_corners:
+                continue
             tp = tyre_paths.get("front" if suf in ("lf", "rf") else "rear")
-            if tp and kr_evo.has(tp):
-                try:
-                    tmsg = MeshData()
-                    tmsg.ParseFromString(kr_evo.read_bytes(tp))
-                    lod = _select_lod(tmsg, max_tris_pref=30000)
-                    if lod is not None:
-                        ent = _pack_mesh_lod_into_blob(lod, f"wheel_{suf}", f"tyre_{suf}", wheel_hubs[suf], blob_parts, blob_cursor, resolve_mat)
-                        if ent:
-                            mesh_entries.append(ent)
-                except Exception:
-                    pass
+            if not tp:
+                continue
+            tmsg = _read_mesh_from_pkgs(tp)
+            if tmsg is None:
+                continue
+            lod = _select_lod(tmsg, max_tris_pref=40000)
+            if lod is not None:
+                ent = _pack_mesh_lod_into_blob(
+                    lod, f"wheel_{suf}", f"tyre_{suf}", wheel_hubs[suf], blob_parts, blob_cursor, resolve_mat, materials, light_clone_cache
+                )
+                if ent:
+                    mesh_entries.append(ent)
 
     if not mesh_entries:
         raise ValueError(f"No renderable meshes found inside {pkg.name}")
@@ -577,8 +1320,82 @@ def build_evo_car_showroom(mod_id: str, env: Optional[AceEnvironment] = None) ->
     )
 
 
+# ---------------------------------------------------------------------------
+# 2. Unconverted AC1 `.kn5` Car Folder Showroom Builder
+# ---------------------------------------------------------------------------
+
+def _extract_ac1_popup_map(kn5: Ac1Kn5, car_dir: Path, lights_ini: Dict[str, Dict[str, str]]) -> Tuple[Dict[str, str], Dict[str, Dict[str, Any]]]:
+    """Extract live pop-up headlight node animations directly from AC1 `animations/lights.ksanim`."""
+    ksanim = discover_popup_lights_ksanim(car_dir, lights_ini)
+    if ksanim is None or not ksanim.tracks:
+        return {}, {}
+
+    node_idx_by_up: Dict[str, int] = {}
+    for ni, nd in enumerate(kn5.nodes):
+        nu = nd.name.upper()
+        if nu not in node_idx_by_up or (nd.node_type == 1 and kn5.nodes[node_idx_by_up[nu]].node_type != 1):
+            node_idx_by_up[nu] = ni
+
+    def _anc(ni: int) -> List[str]:
+        res: List[str] = []
+        cur = ni
+        seen: Set[int] = set()
+        while 0 <= cur < len(kn5.nodes) and cur not in seen:
+            seen.add(cur)
+            res.append(kn5.nodes[cur].name.upper())
+            cur = kn5.nodes[cur].parent_idx
+        res.reverse()
+        return res
+
+    bad_anc = ("COCKPIT", "INT_BASE", "INTERIOR", "STEER_", "DRIVER:", "AC_CREW", "WHEEL_", "RIM_", "HUB_", "SUSP_", "DISC_", "COLLIDER")
+    bad_self = ("STALK", "SWITCH", "BUTTON", "PEDAL", "WIPER", "DOOR", "HOOD", "WING", "SPOILER")
+
+    moving: Set[int] = set()
+    for t_up, tr in ksanim.tracks.items():
+        if t_up not in node_idx_by_up or len(tr.frames) < 2:
+            continue
+        ni = node_idx_by_up[t_up]
+        anc = _anc(ni)
+        if any(b in tok for tok in anc for b in bad_anc):
+            continue
+        if any(b in t_up for b in bad_self) and not any(k in t_up for k in ("LIGHT", "HEAD", "POPUP", "LAMP", "HL_")):
+            continue
+        if float(np.max(np.abs(tr.frames - tr.frames[0:1]))) > 0.015:
+            moving.add(ni)
+
+    if not moving:
+        return {}, {}
+
+    node_to_part: Dict[str, str] = {}
+    part_meta: Dict[str, Dict[str, Any]] = {}
+    for ni in sorted(moving):
+        nd = kn5.nodes[ni]
+        nu = nd.name.upper()
+        tr = ksanim.tracks[nu]
+        p_idx = nd.parent_idx
+        p_world = kn5.nodes[p_idx].world_matrix.astype(np.float32) if 0 <= p_idx < len(kn5.nodes) else np.eye(4, dtype=np.float32)
+        world_fr = np.einsum("nij,jk->nik", tr.frames.astype(np.float32), p_world)
+        bind_w = nd.world_matrix.astype(np.float32)
+        if float(np.max(np.abs(world_fr[-1] - bind_w))) + 0.05 < float(np.max(np.abs(world_fr[0] - bind_w))):
+            world_fr = world_fr[::-1].copy()
+        s_ids = np.round(np.linspace(0, len(world_fr) - 1, min(len(world_fr), 22))).astype(int)
+        sampled = world_fr[s_ids]
+        try:
+            bind_inv = np.linalg.inv(bind_w).astype(np.float32)
+        except np.linalg.LinAlgError:
+            continue
+        pkey = f"popup_{nu.lower()}"
+        node_to_part[nu] = pkey
+        part_meta[pkey] = {
+            "bone": nu,
+            "bind_inv": [round(float(x), 5) for x in bind_inv.reshape(-1)],
+            "frames": [[round(float(x), 5) for x in f.reshape(-1)] for f in sampled],
+        }
+    return node_to_part, part_meta
+
+
 def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = None) -> ShowroomScene:
-    """Extract full 3D WebGL2 showroom scene directly from an unencrypted AC1 car folder (pre-conversion preview!)."""
+    """Extract full 3D OpenGL 3.3 showroom scene directly from an unencrypted AC1 car folder."""
     env = env or detect_environment()
     p = Path(car_id_or_path)
     if not p.is_dir() and env.ac1_cars_dir:
@@ -603,12 +1420,23 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
 
     kn5: Ac1Kn5 = parse_kn5_file(kn5_path)
 
-    # Read display name & brand from ui/ui_car.json
+    # Read optional lights.ini & blurred_objects.ini from data/
+    lights_ini: Dict[str, Dict[str, str]] = {}
+    blur_nodes: Set[str] = set()
+    if (p / "data" / "lights.ini").is_file():
+        lights_ini = parse_ini((p / "data" / "lights.ini").read_text(encoding="utf-8", errors="replace"))
+    if (p / "data" / "blurred_objects.ini").is_file():
+        bini = parse_ini((p / "data" / "blurred_objects.ini").read_text(encoding="utf-8", errors="replace"))
+        for sk, sec in bini.items():
+            if sk.upper().startswith("OBJECT_"):
+                bn = (sec.get("NAME") or "").strip()
+                if bn and parse_float_str(sec.get("MIN_SPEED"), 0.0) > 0.0:
+                    blur_nodes.add(bn.upper())
+
     display_name = p.name
     brand = ""
     ui_json = p / "ui" / "ui_car.json"
     if ui_json.is_file():
-        import json
         try:
             raw_j = re.sub(r",\s*([}\]])", r"\1", ui_json.read_text(encoding="utf-8-sig", errors="replace"))
             obj = json.loads(raw_j)
@@ -617,7 +1445,6 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
         except Exception:
             pass
 
-    # Optional skin override textures from first skin folder
     skin_tex_overrides: Dict[str, Path] = {}
     skins_dir = p / "skins"
     if skins_dir.is_dir():
@@ -628,12 +1455,11 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
             if skin_tex_overrides:
                 break
 
-    # Build texture table
     tex_map: Dict[str, int] = {}
     tex_sources: List[Tuple[str, Any]] = []
 
     def _get_ac1_tex(tname: str) -> Optional[int]:
-        if not tname:
+        if not tname or tname.lower() in ("null.dds", "null.png"):
             return None
         lk = tname.lower()
         if lk in tex_map:
@@ -646,7 +1472,6 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
             tex_map[lk] = len(tex_sources)
             tex_sources.append(("raw", kn5.textures[tname].data))
             return tex_map[lk]
-        # Case-insensitive fallback
         for kt, tex_obj in kn5.textures.items():
             if kt.lower() == lk and tex_obj.data:
                 tex_map[lk] = len(tex_sources)
@@ -654,7 +1479,6 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
                 return tex_map[lk]
         return None
 
-    # Convert AC1 materials -> showroom material records
     materials: List[Dict[str, Any]] = []
     for am in kn5.materials:
         nm = am.name.lower()
@@ -666,21 +1490,37 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
         roughness = 0.38
         metalness = 0.15
         clearcoat = 0.0
+        uv_scale = [1.0, 1.0]
+        if "uvmult" in sh:
+            dm = am.get_float("diffuseMult", 1.0)
+            if 1.2 <= dm <= 64.0:
+                uv_scale = [round(dm, 2), round(dm, 2)]
         light_role = ""
         light_color = [0.0, 0.0, 0.0]
 
-        if "windscreen" in sh or "glass" in nm or "window" in nm:
-            if not ("black" in nm and am.blend_mode == 0):
-                alpha_mode = "blend"
-                color = [0.14, 0.18, 0.22, 0.30]
-                roughness = 0.06
-                metalness = 0.1
-                clearcoat = 0.9
+        is_black_frit = am.blend_mode == 0 and not am.alpha_tested and any(k in nm for k in ("blackglass", "glass_black", "black_glass"))
+        if "mirro" in nm or "mirror" in sh:
+            color = [0.22, 0.25, 0.29, 1.0]
+            roughness = 0.05
+            metalness = 0.96
+            tex_idx = None
+        elif is_black_frit:
+            color = [0.025, 0.028, 0.032, 1.0]
+            roughness = 0.08
+            clearcoat = 0.85
+        elif "windscreen" in sh or "glass" in nm or "window" in nm:
+            alpha_mode = "blend"
+            is_lcover = any(k in nm for k in ("lightglass", "headlight_glass", "lamp_glass", "lens"))
+            color = [0.10, 0.13, 0.16, 0.09 if is_lcover else 0.18]
+            roughness = 0.05
+            metalness = 0.06
+            clearcoat = 0.85
+            tex_idx = None
         elif am.alpha_tested:
             alpha_mode = "mask"
         elif am.blend_mode == 1:
             alpha_mode = "blend"
-            color[3] = 0.45
+            color[3] = 0.36
 
         if any(k in nm for k in ("skin", "paint", "body", "carpaint")) or "carpaint" in sh:
             roughness = 0.20
@@ -689,7 +1529,7 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
         elif any(k in nm for k in ("chrome", "metal", "rim", "alum", "steel")):
             roughness = 0.22
             metalness = 0.85
-        elif any(k in nm for k in ("tyre", "tire", "rubber", "wheel")):
+        elif any(k in nm for k in ("tyre", "tire", "rubber")):
             roughness = 0.82
             metalness = 0.0
         elif "carbon" in nm:
@@ -697,11 +1537,12 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
             metalness = 0.22
             clearcoat = 0.5
 
-        if any(k in nm for k in ("light", "lamp", "led", "head", "tail", "brake")):
-            if any(k in nm for k in ("tail", "rear", "brake", "stop")):
-                light_role, light_color = "rear", [1.0, 0.05, 0.02]
-            elif any(k in nm for k in ("head", "front", "drl")):
-                light_role, light_color = "head", [1.0, 0.97, 0.90]
+        if not any(g in nm for g in ("glass", "window", "skin", "body", "carpaint")):
+            if any(k in nm for k in ("light", "lamp", "led", "headlight", "taillight", "brakelight")):
+                if any(k in nm for k in ("tail", "rear", "brake", "stop")):
+                    light_role, light_color = "rear", [1.0, 0.04, 0.01]
+                elif any(k in nm for k in ("head", "front", "drl")):
+                    light_role, light_color = "head", [1.0, 0.96, 0.88]
 
         materials.append(
             {
@@ -712,6 +1553,7 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
                 "roughness": roughness,
                 "metalness": metalness,
                 "clearcoat": clearcoat,
+                "uv_scale": uv_scale,
                 "alpha_mode": alpha_mode,
                 "double_sided": alpha_mode != "opaque",
                 "tex_idx": tex_idx,
@@ -720,7 +1562,6 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
             }
         )
 
-    # Locate wheel pivots in KN5 scene graph
     wheel_hubs: Dict[str, Tuple[float, float, float]] = {
         "lf": (0.80, 0.33, 1.35),
         "rf": (-0.80, 0.33, 1.35),
@@ -729,30 +1570,75 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
     }
     for suf in ("lf", "rf", "lr", "rr"):
         for cand in (f"WHEEL_{suf.upper()}", f"HUB_{suf.upper()}"):
+            found = False
             for nd in kn5.nodes:
                 if nd.name.upper() == cand:
                     t = nd.world_matrix[3, :3]
                     if np.all(np.isfinite(t)) and float(np.linalg.norm(t)) > 0.05:
                         wheel_hubs[suf] = (float(t[0]), float(t[1]), float(t[2]))
+                        found = True
                         break
+            if found:
+                break
 
-    # Partition KN5 meshes into exterior, interior, and 4 wheel groups (skipping driver/blur/collider)
-    groups: Dict[str, List[Ac1Mesh]] = {"exterior": [], "interior": [], "wheel_lf": [], "wheel_rf": [], "wheel_lr": [], "wheel_rr": []}
+    popup_node_to_part, popup_part_meta = _extract_ac1_popup_map(kn5, p, lights_ini)
+
+    # Partition KN5 meshes properly using node_path.split("/")!
+    groups: Dict[str, List[Ac1Mesh]] = {
+        "exterior": [], "interior": [],
+        "wheel_lf": [], "wheel_rf": [], "wheel_lr": [], "wheel_rr": [],
+        "disc_lf": [], "disc_rf": [], "disc_lr": [], "disc_rr": [],
+        "caliper_lf": [], "caliper_rf": [], "caliper_lr": [], "caliper_rr": [],
+    }
+    for pk in popup_part_meta:
+        groups[pk] = []
+
     for m in kn5.meshes:
         if not m.visible or not m.renderable or len(m.positions) < 3 or len(m.indices) < 3:
             continue
-        up_path = [t.upper() for t in m.node_path]
-        if any(any(bad in t for bad in ("DRIVER:", "AC_CREW", "CREW_", "COCKPIT_LR", "BLUR", "COLLIDER")) for t in up_path):
+        up_path = [t.upper() for t in m.node_path.split("/") if t]
+        if blur_nodes and any(t in blur_nodes for t in up_path):
             continue
+        if any(any(bad in t for bad in ("DRIVER:", "AC_CREW", "CREW_", "COCKPIT_LR", "RIM_BLUR", "TYRE_BLUR", "WHEEL_BLUR", "BLUR_LF", "BLUR_RF", "BLUR_LR", "BLUR_RR", "BLURRED", "COLLIDER")) for t in up_path):
+            continue
+
+        # Pop-up headlight pods first
         placed = False
-        for suf in ("lf", "rf", "lr", "rr"):
-            if any(f"WHEEL_{suf.upper()}" == t or f"RIM_{suf.upper()}" == t for t in up_path):
-                groups[f"wheel_{suf}"].append(m)
+        for t in reversed(up_path):
+            if t in popup_node_to_part:
+                groups[popup_node_to_part[t]].append(m)
                 placed = True
                 break
         if placed:
             continue
-        if any(t in ("COCKPIT_HR", "INT_BASE", "INTERIOR", "STEER_HR") for t in up_path):
+
+        mat_nm = kn5.materials[m.material_id].name.lower() if 0 <= m.material_id < len(kn5.materials) else ""
+        leaf_up = up_path[-1] if up_path else ""
+        is_disc = any(k in leaf_up for k in ("BRAKEDISC", "BRAKE_DISC", "BRAKE_DISK", "ROTOR")) or any(k in mat_nm for k in ("brakedisc", "brake_disc", "brake_disk", "rotor"))
+        is_cal = any(k in leaf_up for k in ("CALIPER", "BREMBO")) or any(k in mat_nm for k in ("caliper", "brembo"))
+
+        for suf in ("lf", "rf", "lr", "rr"):
+            su = suf.upper()
+            if (is_disc or f"DISC_{su}" in up_path) and not is_cal:
+                if any(su in t for t in up_path):
+                    groups[f"disc_{suf}"].append(m)
+                    placed = True
+                    break
+            if is_cal and any(su in t for t in up_path):
+                groups[f"caliper_{suf}"].append(m)
+                placed = True
+                break
+            if f"WHEEL_{su}" in up_path or f"RIM_{su}" in up_path:
+                groups[f"wheel_{suf}"].append(m)
+                placed = True
+                break
+            if f"SUSP_{su}" in up_path or f"HUB_{su}" in up_path:
+                groups[f"caliper_{suf}"].append(m)
+                placed = True
+                break
+        if placed:
+            continue
+        if any(t in ("COCKPIT_HR", "INT_BASE", "INTERIOR", "STEER_HR") or t.startswith("COCKPIT_HR") for t in up_path):
             groups["interior"].append(m)
         else:
             groups["exterior"].append(m)
@@ -760,14 +1646,21 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
     blob_parts: List[bytes] = []
     blob_cursor = [0]
     mesh_entries: List[Dict[str, Any]] = []
+    light_clone_cache: Dict[Tuple[int, str], int] = {}
 
     for gname, mlist in groups.items():
         if not mlist:
             continue
-        pivot = wheel_hubs[gname[6:]] if gname.startswith("wheel_") else (0.0, 0.0, 0.0)
+        if gname.startswith("wheel_"):
+            pivot = wheel_hubs[gname[6:]]
+        elif gname.startswith("disc_"):
+            pivot = wheel_hubs[gname[5:]]
+        elif gname.startswith("caliper_"):
+            pivot = wheel_hubs[gname[8:]]
+        else:
+            pivot = (0.0, 0.0, 0.0)
         piv_arr = np.array(pivot, dtype=np.float32)
 
-        # Group by material_id
         by_mat: Dict[int, List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = {}
         for m in mlist:
             mat4 = m.world_matrix
@@ -800,51 +1693,38 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
         for mid_i, chunks in sorted(by_mat.items()):
             b_start = i_off_local
             b_cnt = 0
+            b_pts_chunks = []
             for pos, nrm, uv, idx in chunks:
                 all_p.append(pos)
                 all_n.append(nrm)
                 all_u.append(uv)
                 all_i.append(idx + np.uint32(v_off_local))
+                b_pts_chunks.append(pos + piv_arr)
                 v_off_local += len(pos)
                 i_off_local += len(idx)
                 b_cnt += len(idx)
-            batches.append({"name": materials[mid_i]["name"], "start": b_start, "count": b_cnt, "mat_idx": mid_i})
+            eff_mat = mid_i
+            if materials[mid_i].get("light_role"):
+                eff_mat = _validate_batch_light_material(
+                    mid_i, np.concatenate(b_pts_chunks, axis=0), b_cnt // 3, materials, light_clone_cache
+                )
+            batches.append({"name": materials[mid_i]["name"], "start": b_start, "count": b_cnt, "mat_idx": eff_mat})
 
-        cat_p = np.concatenate(all_p, axis=0)
-        cat_n = np.concatenate(all_n, axis=0)
-        cat_u = np.concatenate(all_u, axis=0)
-        cat_i = np.concatenate(all_i, axis=0)
-
-        inter = np.empty((len(cat_p), 8), dtype=np.float32)
-        inter[:, 0:3] = cat_p
-        inter[:, 3:6] = cat_n
-        inter[:, 6:8] = cat_u
-
-        v_bytes = inter.tobytes()
-        i_bytes = cat_i.tobytes()
-        v_off = blob_cursor[0]
-        blob_parts.append(v_bytes)
-        blob_cursor[0] += len(v_bytes)
-        i_off = blob_cursor[0]
-        blob_parts.append(i_bytes)
-        blob_cursor[0] += len(i_bytes)
-
-        bmin = cat_p.min(axis=0) + piv_arr
-        bmax = cat_p.max(axis=0) + piv_arr
-        mesh_entries.append(
-            {
-                "id": gname,
-                "part": gname,
-                "pivot": [round(float(pivot[0]), 4), round(float(pivot[1]), 4), round(float(pivot[2]), 4)],
-                "v_off": v_off,
-                "v_count": int(len(cat_p)),
-                "i_off": i_off,
-                "i_count": int(len(cat_i)),
-                "bmin": [float(bmin[0]), float(bmin[1]), float(bmin[2])],
-                "bmax": [float(bmax[0]), float(bmax[1]), float(bmax[2])],
-                "batches": batches,
-            }
+        ent = _append_packed_mesh(
+            np.concatenate(all_p, axis=0),
+            np.concatenate(all_n, axis=0),
+            np.concatenate(all_u, axis=0),
+            np.concatenate(all_i, axis=0),
+            batches,
+            part=gname,
+            mesh_id=gname,
+            pivot=pivot,
+            blob_parts=blob_parts,
+            blob_cursor=blob_cursor,
+            popup_anim=popup_part_meta.get(gname),
         )
+        if ent is not None:
+            mesh_entries.append(ent)
 
     if not mesh_entries:
         raise ValueError(f"No renderable geometry found in {kn5_path.name}")
@@ -877,7 +1757,6 @@ def _finalize_showroom_scene(
 ) -> ShowroomScene:
     mins = np.array([m["bmin"] for m in mesh_entries], dtype=np.float32).min(axis=0)
     maxs = np.array([m["bmax"] for m in mesh_entries], dtype=np.float32).max(axis=0)
-    # Clamp wild floor/origin outliers
     span = np.maximum(maxs - mins, np.array([0.8, 0.6, 1.5], dtype=np.float32))
     center = 0.5 * (mins + maxs)
     radius = max(1.6, float(np.linalg.norm(span)) * 0.52)
@@ -888,8 +1767,8 @@ def _finalize_showroom_scene(
     total_tris = sum(m["i_count"] // 3 for m in mesh_entries)
     total_batches = sum(len(m["batches"]) for m in mesh_entries)
     light_mats = sum(1 for mat in materials if mat.get("light_role"))
+    popup_bones = sum(1 for m in mesh_entries if m.get("popup_anim"))
 
-    # Clean internal bmin/bmax from individual mesh descriptors
     clean_meshes = []
     for m in mesh_entries:
         cm = {k: v for k, v in m.items() if k not in ("bmin", "bmax")}
@@ -918,6 +1797,7 @@ def _finalize_showroom_scene(
             "materials": len(materials),
             "textures": len(tex_sources),
             "light_materials": light_mats,
+            "popup_bones": popup_bones,
             "bin_bytes": len(blob),
         },
         "meshes": clean_meshes,

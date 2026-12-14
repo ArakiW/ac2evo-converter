@@ -18,7 +18,7 @@ from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 from .sdk_bridge import AceEnvironment
-from .showroom import ShowroomScene, get_showroom_texture_png
+from .showroom import ShowroomScene, _gpu_tex_to_pil_rgba, decode_showroom_texture_gpu
 
 # ---------------------------------------------------------------------------
 # OpenGL 3.3 Core Shaders (GGX PBR + Clearcoat + Studio Softbox + Fresnel Glass)
@@ -56,6 +56,7 @@ uniform vec4 uColor;
 uniform float uRoughness;
 uniform float uMetalness;
 uniform float uClearcoat;
+uniform vec2 uUvScale;
 uniform int uAlphaMode;
 uniform int uHasTex;
 uniform sampler2D uTex;
@@ -160,7 +161,7 @@ void main() {
 
     vec4 tex = vec4(1.0);
     if (uHasTex == 1) {
-        tex = texture(uTex, vUv);
+        tex = texture(uTex, vUv * uUvScale);
         tex.rgb = srgbToLin(tex.rgb);
     }
 
@@ -208,9 +209,12 @@ void main() {
     }
 
     if (uAlphaMode == 2) {
-        float fr = pow(1.0 - NdotV, 3.6);
-        alpha = clamp(alpha + fr * 0.62, 0.16, 0.92);
-        col += sampleStudioEnv(R, 0.04) * (0.22 + 0.75 * fr);
+        // Physically balanced crystal-clear automotive glass: low straight-on tint so cockpit interior
+        // stays crisp & readable, with realistic Fresnel studio softbox reflection at grazing angles.
+        float fr = 0.03 + 0.97 * pow(1.0 - NdotV, 4.4);
+        vec3 glassRefl = sampleStudioEnv(R, 0.05) * fr * 0.56;
+        col = albedo * 0.22 + glassRefl + Lo * 0.14;
+        alpha = clamp(uColor.a * tex.a + fr * 0.28, 0.05, 0.68);
     }
 
     col = acesToneMap(col);
@@ -374,10 +378,57 @@ def _compile_shader_program(vs_src: str, fs_src: str) -> int:
     return int(prog)
 
 
-class _TextureDecodeWorker(QThread):
-    """Decodes ShowroomScene textures off the UI thread and streams RGBA buffers to GPU."""
+_GL_COMPRESSED_FORMATS: Dict[str, int] = {
+    "BC1": 0x83F1,  # GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
+    "BC3": 0x83F3,  # GL_COMPRESSED_RGBA_S3TC_DXT5_EXT
+    "BC4": 0x8DBB,  # GL_COMPRESSED_RED_RGTC1
+    "BC5": 0x8DBD,  # GL_COMPRESSED_RG_RGTC2
+    "BC7": 0x8E8C,  # GL_COMPRESSED_RGBA_BPTC_UNORM
+}
 
-    texture_ready = Signal(int, int, int, int, bytes)  # (token, tex_idx, w, h, rgba_bytes)
+
+def _mat4_popup(popup_anim: Dict[str, Any], t: float) -> np.ndarray:
+    """Evaluate smooth interpolated pop-up headlight OpenGL model matrix (row-major col-vector)."""
+    t_clamped = max(0.0, min(1.0, float(t)))
+    if t_clamped <= 1e-4:
+        return _mat4_identity()
+    frames = popup_anim.get("frames") or []
+    if not frames:
+        return _mat4_identity()
+    bind_inv = popup_anim["_bind_inv_np"]
+    f_arr = popup_anim["_frames_np"]
+    n = len(f_arr)
+    if n == 1:
+        f_mat = f_arr[0]
+    else:
+        pos_f = t_clamped * (n - 1)
+        i0 = int(math.floor(pos_f))
+        i1 = min(n - 1, i0 + 1)
+        frac = pos_f - i0
+        if i0 == i1 or frac <= 1e-4:
+            f_mat = f_arr[i0]
+        else:
+            f_mat = (1.0 - frac) * f_arr[i0] + frac * f_arr[i1]
+            # Orthonormalize interpolated 3x3 rotation so lid never shrinks mid-swing
+            try:
+                u, _, vt = np.linalg.svd(f_mat[:3, :3].astype(np.float64))
+                r = u @ vt
+                if float(np.linalg.det(r)) < 0.0:
+                    u[:, -1] *= -1.0
+                    r = u @ vt
+                f_mat = f_mat.copy()
+                f_mat[:3, :3] = r.astype(np.float32)
+            except np.linalg.LinAlgError:
+                pass
+    # Row-vector skinning: p_world = p_bind @ (bind_inv @ f_mat); transpose for OpenGL column-vector uModel!
+    m_row = bind_inv @ f_mat
+    return np.ascontiguousarray(m_row.T, dtype=np.float32)
+
+
+class _TextureDecodeWorker(QThread):
+    """Decodes ShowroomScene textures off the UI thread (reuses open KsPkgReaders; zero PNG overhead!)."""
+
+    texture_ready = Signal(int, int, int, int, str, bytes)  # (token, tex_idx, w, h, fmt_tag, raw_bytes)
 
     def __init__(self, token: int, scene: ShowroomScene, env: AceEnvironment, needed_indices: List[int]) -> None:
         super().__init__()
@@ -391,20 +442,16 @@ class _TextureDecodeWorker(QThread):
         self._cancelled = True
 
     def run(self) -> None:
+        kr_pool: Dict[str, Any] = {}
         for idx in self._indices:
             if self._cancelled:
                 return
-            png = get_showroom_texture_png(self._scene, idx, self._env)
-            if not png or self._cancelled:
+            gpu_tex = decode_showroom_texture_gpu(self._scene, idx, self._env, kr_pool=kr_pool, max_dim=1024)
+            if not gpu_tex or self._cancelled:
                 continue
-            try:
-                img = Image.open(io.BytesIO(png)).convert("RGBA")
-                w, h = img.size
-                raw = img.tobytes("raw", "RGBA", 0, 1)
-                if not self._cancelled:
-                    self.texture_ready.emit(self._token, idx, w, h, raw)
-            except Exception:
-                continue
+            w, h, fmt_tag, raw = gpu_tex
+            if not self._cancelled:
+                self.texture_ready.emit(self._token, idx, w, h, fmt_tag, raw)
 
 
 class CarShowroomGLWidget(QOpenGLWidget):
@@ -455,10 +502,13 @@ class CarShowroomGLWidget(QOpenGLWidget):
         self._wheel_spin_angle = 0.0
         self.steer_deg = 0.0
         self.lights_on = True
+        self._popup_t = 1.0  # 0.0=closed, 1.0=open (smoothly tracks self.lights_on!)
         self.wireframe = False
         self.show_interior = True
         self.env_mode = 0  # 0=Dark Studio, 1=Pit-Wall Warm, 2=Daylight
         self.highlight_mat_idx = -1
+        self._has_s3tc = False
+        self._has_bptc = False
 
         self._dragging = False
         self._pan_mode = False
@@ -493,11 +543,20 @@ class CarShowroomGLWidget(QOpenGLWidget):
             self._prog_car,
             [
                 "uModel", "uNormalMat", "uViewProj", "uCamPos", "uColor",
-                "uRoughness", "uMetalness", "uClearcoat", "uAlphaMode",
+                "uRoughness", "uMetalness", "uClearcoat", "uUvScale", "uAlphaMode",
                 "uHasTex", "uTex", "uLightsOn", "uLightColor", "uLightRole",
                 "uEnvMode", "uHighlight",
             ],
         )
+        # Detect GPU hardware BC1/BC3 (S3TC) and BC7 (BPTC) support once
+        try:
+            n_ext = int(GL.glGetIntegerv(GL.GL_NUM_EXTENSIONS))
+            exts = {GL.glGetStringi(GL.GL_EXTENSIONS, i).decode("ascii", "ignore") for i in range(n_ext)}
+            self._has_s3tc = ("GL_EXT_texture_compression_s3tc" in exts) or ("GL_ARB_texture_compression_s3tc" in exts)
+            self._has_bptc = ("GL_ARB_texture_compression_bptc" in exts) or ("GL_EXT_texture_compression_bptc" in exts)
+        except Exception:
+            self._has_s3tc = True
+            self._has_bptc = True
         self._loc_wire = self._collect_uniforms(self._prog_wire, ["uModel", "uViewProj", "uWireColor"])
         self._loc_floor = self._collect_uniforms(
             self._prog_floor, ["uFloorY", "uViewProj", "uCarHalf", "uCarCenter", "uLightsOn", "uEnvMode"]
@@ -593,6 +652,12 @@ class CarShowroomGLWidget(QOpenGLWidget):
             GL.glVertexAttribPointer(2, 2, GL.GL_FLOAT, GL.GL_FALSE, 32, ctypes.c_void_p(24))
             GL.glBindVertexArray(0)
 
+            popup_anim = md.get("popup_anim")
+            if popup_anim is not None:
+                popup_anim = dict(popup_anim)
+                popup_anim["_bind_inv_np"] = np.asarray(popup_anim["bind_inv"], dtype=np.float32).reshape(4, 4)
+                popup_anim["_frames_np"] = np.asarray(popup_anim["frames"], dtype=np.float32).reshape(-1, 4, 4)
+
             self._gpu_meshes.append(
                 {
                     "id": md["id"],
@@ -602,6 +667,7 @@ class CarShowroomGLWidget(QOpenGLWidget):
                     "vbo": vbo,
                     "ibo": ibo,
                     "batches": md["batches"],
+                    "popup_anim": popup_anim,
                 }
             )
 
@@ -613,17 +679,52 @@ class CarShowroomGLWidget(QOpenGLWidget):
             self._tex_worker = worker
             worker.start()
 
-    def _on_texture_decoded(self, token: int, tex_idx: int, w: int, h: int, rgba_bytes: bytes) -> None:
+    def _on_texture_decoded(self, token: int, tex_idx: int, w: int, h: int, fmt_tag: str, raw_bytes: bytes) -> None:
         if token != self._load_token or not self._gl_ready:
             return
         self.makeCurrent()
         tex = int(GL.glGenTextures(1))
         GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
         GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
-        GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, w, h, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, rgba_bytes)
-        GL.glGenerateMipmap(GL.GL_TEXTURE_2D)
-        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR_MIPMAP_LINEAR)
-        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+
+        uploaded = False
+        can_comp = (
+            (fmt_tag in ("BC1", "BC3") and self._has_s3tc)
+            or (fmt_tag in ("BC4", "BC5"))
+            or (fmt_tag == "BC7" and self._has_bptc)
+        )
+        if fmt_tag in _GL_COMPRESSED_FORMATS and can_comp:
+            try:
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_BASE_LEVEL, 0)
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAX_LEVEL, 0)
+                GL.glCompressedTexImage2D(
+                    GL.GL_TEXTURE_2D, 0, _GL_COMPRESSED_FORMATS[fmt_tag], w, h, 0, len(raw_bytes), raw_bytes
+                )
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR)
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+                uploaded = True
+            except Exception:
+                uploaded = False
+
+        if not uploaded:
+            if fmt_tag == "BGRA":
+                GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, w, h, 0, GL.GL_BGRA, GL.GL_UNSIGNED_BYTE, raw_bytes)
+            elif fmt_tag == "RGBA":
+                GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, w, h, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, raw_bytes)
+            else:
+                im = _gpu_tex_to_pil_rgba(w, h, fmt_tag, raw_bytes)
+                if im is not None:
+                    rgba = im.tobytes("raw", "RGBA", 0, 1)
+                    GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, im.width, im.height, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, rgba)
+                else:
+                    GL.glDeleteTextures([tex])
+                    GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
+                    self.doneCurrent()
+                    return
+            GL.glGenerateMipmap(GL.GL_TEXTURE_2D)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR_MIPMAP_LINEAR)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+
         GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_REPEAT)
         GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_REPEAT)
         GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
@@ -632,19 +733,24 @@ class CarShowroomGLWidget(QOpenGLWidget):
         self.update()
 
     def load_all_textures_sync(self) -> None:
-        """Blocking helper for headless/automated visual verification snapshots."""
+        """Blocking helper for headless/automated visual verification snapshots (fast shared-reader path)."""
         if self._scene is None or not self._gl_ready:
             return
         needed = sorted({m["tex_idx"] for m in self._scene.manifest["materials"] if m.get("tex_idx") is not None})
+        kr_pool: Dict[str, Any] = {}
         for idx in needed:
             if idx in self._gpu_textures:
                 continue
-            png = get_showroom_texture_png(self._scene, idx, self._env)
-            if not png:
+            gpu_tex = decode_showroom_texture_gpu(self._scene, idx, self._env, kr_pool=kr_pool, max_dim=1024)
+            if not gpu_tex:
                 continue
-            img = Image.open(io.BytesIO(png)).convert("RGBA")
-            w, h = img.size
-            self._on_texture_decoded(self._load_token, idx, w, h, img.tobytes("raw", "RGBA", 0, 1))
+            w, h, fmt_tag, raw = gpu_tex
+            self._on_texture_decoded(self._load_token, idx, w, h, fmt_tag, raw)
+
+    def set_popup_instant(self, open_state: bool) -> None:
+        self.lights_on = bool(open_state)
+        self._popup_t = 1.0 if open_state else 0.0
+        self.update()
 
     def set_camera_preset(self, preset: str, instant: bool = False) -> None:
         b = (
@@ -698,7 +804,16 @@ class CarShowroomGLWidget(QOpenGLWidget):
         if self.auto_spin:
             self._t_yaw += dt * 0.24
         if self.wheel_spin:
-            self._wheel_spin_angle += dt * 4.8
+            self._wheel_spin_angle += dt * 5.6
+
+        # Smooth pop-up headlight open/close swing (~0.42s) synced to lights_on
+        target_popup = 1.0 if self.lights_on else 0.0
+        if abs(self._popup_t - target_popup) > 1e-4:
+            step = dt * 2.4
+            if self._popup_t < target_popup:
+                self._popup_t = min(1.0, self._popup_t + step)
+            else:
+                self._popup_t = max(0.0, self._popup_t - step)
 
         k = 1.0 - math.exp(-dt * 9.5)
         self._yaw += (self._t_yaw - self._yaw) * k
@@ -709,11 +824,20 @@ class CarShowroomGLWidget(QOpenGLWidget):
 
     def _model_for(self, gm: Dict[str, Any]) -> np.ndarray:
         part = gm["part"]
-        if not part.startswith("wheel_"):
-            return _mat4_identity()
-        is_front = part in ("wheel_lf", "wheel_rf")
-        steer = math.radians(self.steer_deg) if is_front else 0.0
-        return _mat4_wheel(gm["pivot"], steer, self._wheel_spin_angle)
+        if part.startswith("wheel_") or part.startswith("disc_"):
+            is_front = part.endswith("_lf") or part.endswith("_rf")
+            steer = math.radians(self.steer_deg) if is_front else 0.0
+            return _mat4_wheel(gm["pivot"], steer, self._wheel_spin_angle)
+        if part.startswith("caliper_"):
+            is_front = part.endswith("_lf") or part.endswith("_rf")
+            steer = math.radians(self.steer_deg) if is_front else 0.0
+            return _mat4_wheel(gm["pivot"], steer, 0.0)
+        if gm.get("popup_anim") is not None:
+            # Smoothstep ease-in-out on _popup_t
+            t = self._popup_t
+            te = t * t * (3.0 - 2.0 * t)
+            return _mat4_popup(gm["popup_anim"], te)
+        return _mat4_identity()
 
     def paintGL(self) -> None:
         if not self._gl_ready:
@@ -806,10 +930,12 @@ class CarShowroomGLWidget(QOpenGLWidget):
 
                     c = mat["color"]
                     lc = mat.get("light_color") or [0.0, 0.0, 0.0]
+                    uvs = mat.get("uv_scale") or [1.0, 1.0]
                     GL.glUniform4f(self._loc_car["uColor"], float(c[0]), float(c[1]), float(c[2]), float(c[3]))
                     GL.glUniform1f(self._loc_car["uRoughness"], float(mat["roughness"]))
                     GL.glUniform1f(self._loc_car["uMetalness"], float(mat["metalness"]))
                     GL.glUniform1f(self._loc_car["uClearcoat"], float(mat["clearcoat"]))
+                    GL.glUniform2f(self._loc_car["uUvScale"], float(uvs[0]), float(uvs[1]))
                     GL.glUniform1i(
                         self._loc_car["uAlphaMode"],
                         2 if is_blend else (1 if mat["alpha_mode"] == "mask" else 0),

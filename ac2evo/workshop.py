@@ -129,15 +129,14 @@ def _decode_texture_to_png_bytes(kr: KsPkgReader, tex_path: str, max_dim: int = 
             if fmt in (5, 6):
                 buf = buf[:, :, [2, 1, 0, 3]]
             img = Image.fromarray(buf, mode="RGBA")
-        # AC EVO PixelFormat: 12/13 = BC1 (DXT1), 16/17 = BC3 (DXT5)
-        elif fmt in (12, 13, 16, 17):
-            is_bc1 = fmt in (12, 13)
-            fourcc = b"DXT1" if is_bc1 else b"DXT5"
-            bpb = 8 if is_bc1 else 16
+        # AC EVO PixelFormat: 12/13 = BC1 (DXT1), 16/17 = BC3 (DXT5), 27 = BC4, 33/34 = BC7, 35 = BC5
+        elif fmt in (12, 13, 16, 17, 27, 33, 34, 35):
+            is_8b = fmt in (12, 13, 27)
+            bpb = 8 if is_8b else 16
             bw = max(1, (w + 3) // 4)
             bh = max(1, (h + 3) // 4)
             if tm.isTiled:
-                tw = int(tm.tilingInfo.tileWidthInTexels) or (512 if is_bc1 else 256)
+                tw = int(tm.tilingInfo.tileWidthInTexels) or (512 if is_8b else 256)
                 th = int(tm.tilingInfo.tileHeightInTexels) or 256
                 tbw = max(1, tw // 4)
                 tbh = max(1, th // 4)
@@ -166,11 +165,20 @@ def _decode_texture_to_png_bytes(kr: KsPkgReader, tex_path: str, max_dim: int = 
                 if len(raw) < row_stride * bh:
                     return None
                 tight = np.frombuffer(raw[: row_stride * bh], dtype=np.uint8).reshape(bh, row_stride)[:, :src_row].tobytes()
-            dds_hdr = bytearray(128)
-            dds_hdr[0:4] = b"DDS "
-            struct.pack_into("<IIIIIII", dds_hdr, 4, 124, 0x00081007, h, w, len(tight), 0, 1)
-            struct.pack_into("<II4sIIIII", dds_hdr, 76, 32, 0x4, fourcc, 0, 0, 0, 0, 0)
-            struct.pack_into("<I", dds_hdr, 108, 0x1000)
+            if fmt in (33, 34):
+                dds_hdr = bytearray(148)
+                dds_hdr[0:4] = b"DDS "
+                struct.pack_into("<IIIIIII", dds_hdr, 4, 124, 0x00081007, h, w, len(tight), 0, 1)
+                struct.pack_into("<II4sIIIII", dds_hdr, 76, 32, 0x4, b"DX10", 0, 0, 0, 0, 0)
+                struct.pack_into("<I", dds_hdr, 108, 0x1000)
+                struct.pack_into("<5I", dds_hdr, 128, 98, 3, 0, 1, 0)
+            else:
+                fourcc = {12: b"DXT1", 13: b"DXT1", 16: b"DXT5", 17: b"DXT5", 27: b"ATI1", 35: b"ATI2"}[fmt]
+                dds_hdr = bytearray(128)
+                dds_hdr[0:4] = b"DDS "
+                struct.pack_into("<IIIIIII", dds_hdr, 4, 124, 0x00081007, h, w, len(tight), 0, 1)
+                struct.pack_into("<II4sIIIII", dds_hdr, 76, 32, 0x4, fourcc, 0, 0, 0, 0, 0)
+                struct.pack_into("<I", dds_hdr, 108, 0x1000)
             img = Image.open(io.BytesIO(bytes(dds_hdr) + tight)).convert("RGBA")
         else:
             return None

@@ -12,7 +12,7 @@
   &nbsp;|&nbsp;
   <a href="https://www.bilibili.com/video/BV1HcCmzFE8H/"><strong>Bilibili (中文演示 · BV1HcCmzFE8H)</strong></a>
   &nbsp;|&nbsp;
-  <a href="https://github.com/ArakiW/ac2evo-converter/releases"><strong>Download Portable EXE (v0.14.0)</strong></a>
+  <a href="https://github.com/ArakiW/ac2evo-converter/releases"><strong>Download Portable EXE (v0.15.0)</strong></a>
 </p>
 
 <p align="center">
@@ -20,12 +20,12 @@
 </p>
 
 <p align="center">
-  <img src="docs/studio_showroom_pagani_v0140.png" alt="ac2evo Studio v0.14.0 — Pure Native Qt 6 + OpenGL 3.3 3D PBR Showroom (Pagani Huayra BC)" width="49%">
-  <img src="docs/studio_showroom_f1_v0140.png" alt="ac2evo Studio v0.14.0 — Pure Native Qt 6 + OpenGL 3.3 3D PBR Showroom (Red Bull F1 RB20)" width="49%">
+  <img src="docs/showroom_popup_512tr_v0150.png" alt="ac2evo Studio v0.15.0 — Live Pop-Up Headlights & Crystal-Clear Interior in OpenGL 3.3 Showroom (Ferrari 512 TR)" width="49%">
+  <img src="docs/showroom_steer_sync_v0150.png" alt="ac2evo Studio v0.15.0 — Synchronized Steering Knuckle, Brembo Caliper, Brake Rotor & Wheel Spin (Pagani Huayra BC)" width="49%">
 </p>
 <p align="center">
-  <img src="docs/studio_dyno_v0140.png" alt="ac2evo Studio v0.14.0 — Native Qt 6 Workshop Dyno & Tuning Lab" width="49%">
-  <img src="docs/studio_track_v0140.png" alt="ac2evo Studio v0.14.0 — Native Qt 6 AC1 Track Converter with AI Spline Map" width="49%">
+  <img src="docs/studio_showroom_pagani_v0140.png" alt="ac2evo Studio — Pure Native Qt 6 + OpenGL 3.3 3D PBR Showroom (Pagani Huayra BC)" width="49%">
+  <img src="docs/studio_dyno_v0140.png" alt="ac2evo Studio — Native Qt 6 Workshop Dyno & Tuning Lab" width="49%">
 </p>
 
 ---
@@ -53,7 +53,7 @@ Before running the converter, make sure you have installed via **Steam**:
 
 #### Option 1: Portable Windows EXE (Recommended — No Python Needed)
 
-1. Download the latest `AC2EVO_Converter_v0.14.0_win64.zip` from **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)**.
+1. Download the latest `AC2EVO_Converter_v0.15.0_win64.zip` from **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)**.
 2. **Extract the full archive** to any folder (keep `AC2EVO_Converter.exe` next to its `_internal` folder).
 3. Double-click `AC2EVO_Converter.exe` to launch **ac2evo Studio** — a **100% pure native Qt 6 + OpenGL 3.3 desktop application** (zero browser, zero Microsoft Edge, zero WebView2, zero local HTTP ports; pass `--legacy-tk` for classic Tkinter).
 4. Drag-and-drop AC1 car/track **folders**, `.zip` archives, or ready `.kspkg` / `.json` mods directly onto the window, or pick from your scanned local AC1 library.
@@ -96,9 +96,13 @@ python -m ac2evo convert ks_pagani_huayra_bc --workspace
 python scripts/build_release_package.py
 ```
 
-### ✨ Core Highlights (v0.14.0)
+### ✨ Core Highlights (v0.15.0)
 
-- **100% Pure Native Qt 6 + OpenGL 3.3 Core Desktop App (New in v0.14.0)**: Completely browser-free, zero Microsoft Edge, zero WebView2, zero local HTTP ports. Built on open-source Qt 6 (`PySide6-Essentials`), antialiased `QPainter` Pit-Wall telemetry widgets, and native OS file/folder drag-and-drop.
+- **Official Pop-Up Headlight Animations (`lights.ksanim` → `car_animations.lights`, New in v0.15.0)**: Converts AC1 `animations/lights.ksanim` (v1 & v2) directly into official AC EVO `<car>_ext_lights.animation` (`AnimationData`), preserves pop-up headlight bones on `exterior.mesh`, wires `ActorData.car.car_animations.lights`, and animates pop-up pods smoothly open/closed in the live 3D Showroom (verified on Ferrari 512 TR, Ferrari F40, Lamborghini Countach, Mazda RX-7, and Toyota AE86).
+- **Synchronized Steering Axis, Calipers (`SUSP_*`), Brake Rotors (`DISC_*`) & Wheels (New in v0.15.0)**: Emits the full official 5-bone-per-corner suspension rig (`HUB_*` → `SUSP_*`, `DISC_*`, `WHEEL_*`, `TYRE_*`), auto-assigns/splits brake discs and calipers onto `DISC_*` & `SUSP_*` so calipers steer with the wheel without spinning while rotors steer & spin coaxially in both AC EVO in-game and the 3D Showroom.
+- **Native / Custom EVO Mod Support + Hardware GPU BC7 Texture Streaming (New in v0.15.0)**: Reads `ActorData.car.base_meshes` custom rims & tyres (with attachment offsets), uploads BC1/BC3/BC4/BC5/BC7 directly via `glCompressedTexImage2D` with reused `.kspkg` handles (~12× faster texture streaming, 85 textures in ~1.1s), and fixes BC7 thumbnail/livery decoding in Mod Library & Livery Studio.
+- **Precision Light Binding & Crystal-Clear Interior Rendering (New in v0.15.0)**: Exact leaf-first `lights.ini` matching with giant-chassis geometry guards, `COLOR=0,0,0` filtering, front/rear color sanity checks, non-crushed AO×leather interior baking with `diffuseMult` UV tiling, realistic mirror chrome, and physically balanced clear Fresnel windscreen glass.
+- **100% Pure Native Qt 6 + OpenGL 3.3 Core Desktop App**: Completely browser-free, zero Microsoft Edge, zero WebView2, zero local HTTP ports. Built on open-source Qt 6 (`PySide6-Essentials`), antialiased `QPainter` Pit-Wall telemetry widgets, and native OS file/folder drag-and-drop.
 - **Hardware-Accelerated OpenGL 3.3 Core 3D PBR Showroom (`4× MSAA`)**: Zero-copy in-memory GPU PBR renderer (GGX metallic-roughness + automotive clearcoat + procedural studio softbox reflections + Fresnel glass + ACES tonemapping). Preview both **installed AC EVO `.kspkg` mods** (instantly reflecting paint & custom livery edits) and **unconverted local AC1 `.kn5` cars** with 360° orbit + 6 camera presets, live wheel spin & front steering (`-32° ~ +32°`), live `VehicleLight` headlights/taillights toggle, hardware wireframe overlay, 3 studio lighting rigs, and interactive material highlighting chips.
 - **Six Original Pit-Wall Telemetry Stations**: **Car Converter**, **Track Converter**, **Mod Library**, **3D Showroom**, **Workshop Dyno & Tuning**, and **Livery & PBR Material Studio**.
 - **AC1 → AC EVO Track Converter (New in v0.12.0)**: Converts unencrypted AC1 tracks (single & multi-layout) into official AC EVO `.track`, `.scene`, spatial static mesh chunks, `surfaces.ini` physics colliders (`SurfaceDefinitionData`), starting grids, pitboxes, hotlap spawns, timing gates, `fast_lane.ai` / `pit_lane.ai` (`AISplineData`), SVG + texture trackmaps, optional SDK Editor workspace, and a **non-destructive** `ac2evo_tracks_registry.kspkg` overlay (never modifies Steam's original `content.kspkg`).
@@ -142,7 +146,7 @@ python scripts/build_release_package.py
 
 #### 方式一：下载绿色免安装 EXE（推荐，无需 Python）
 
-1. 前往 **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)** 下载最新 `AC2EVO_Converter_v0.14.0_win64.zip`。
+1. 前往 **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)** 下载最新 `AC2EVO_Converter_v0.15.0_win64.zip`。
 2. **完整解压**到任意目录（保持 `AC2EVO_Converter.exe` 与同级 `_internal` 文件夹在一起）。
 3. 双击 `AC2EVO_Converter.exe` 启动 **100% 纯原生 Qt 6 + OpenGL 3.3 桌面客户端** `ac2evo Studio`（零浏览器、零微软 Edge、零 WebView2、零本地端口；如需旧版 Tkinter 界面，可带 `--legacy-tk` 参数运行）。
 4. 支持直接把 AC1 车辆/赛道**整个文件夹**、`.zip` 或成品 `.kspkg` / `.json` 拖进窗口安装或预选，也可在左侧本地库批量勾选一键转换。
@@ -185,9 +189,13 @@ python -m ac2evo convert ks_pagani_huayra_bc --workspace
 python scripts/build_release_package.py
 ```
 
-### ✨ 当前版本核心特性（v0.14.0）
+### ✨ 当前版本核心特性（v0.15.0）
 
-- **100% 纯原生 Qt 6 + OpenGL 3.3 桌面客户端（v0.14.0 重构）**：彻底移除任何网页、微软 Edge、WebView2 与本地 HTTP 端口依赖，基于开源 Qt 6 (`PySide6`) 与原生 `QPainter` 矢量控件打造，原生支持直接拖放文件夹 / `.zip` / `.kspkg` / `.json`。
+- **官方跳灯动画全链路支持（v0.15.0 新增）**：自动解析 AC1 `animations/lights.ksanim`（v1/v2），转换为官方标准 AC EVO `<car>_ext_lights.animation` 并绑定 `ActorData.car.car_animations.lights` 与 `exterior.mesh` 跳灯骨骼，同时在 3D 展厅切换「车灯 / 跳灯开关」时实时平滑开合（已实测法拉利 512 TR、F40、兰博基尼 Countach、马自达 RX-7、丰田 AE86）。
+- **转向轴 / 刹车卡钳（`SUSP_*`）/ 刹车盘（`DISC_*`）/ 轮毂轮胎 100% 同步联动（v0.15.0 修复）**：补齐官方 5 骨骼单轮结构（`HUB_*` → `SUSP_*`、`DISC_*`、`WHEEL_*`、`TYRE_*`），并自动将卡钳绑定到 `SUSP_*`、刹车盘绑定到 `DISC_*`，彻底解决游戏内与 3D 展厅中转向时卡钳/刹车盘与轮胎轮毂脱节及轮毂不转的问题。
+- **第三方/自制原生 AC EVO Mod 兼容 + GPU 硬件 BC7 贴图直传（v0.15.0 新增）**：完整读取 `ActorData.car.base_meshes` 自定义轮毂与轮胎路径及偏移，支持 OpenGL 硬件 `glCompressedTexImage2D` 直传 BC1/BC3/BC4/BC5/BC7（85 张贴图解码提速 ~12 倍至 1.1 秒），并同步打通 Mod 车库缩略图与涂装室 BC7 解码。
+- **精准车灯防误绑与清晰内饰渲染（v0.15.0 修复）**：重构 `lights.ini` 精确叶节点匹配与大车身防误绑保护、过滤 `COLOR=0,0,0` 与前后灯色校验（彻底修复 499P 整车泛白与 512TR 红头灯），优化内饰 AO×皮革烘焙、`diffuseMult` UV 平铺、后视镜镀铬与通透菲涅尔前挡玻璃着色。
+- **100% 纯原生 Qt 6 + OpenGL 3.3 桌面客户端**：彻底移除任何网页、微软 Edge、WebView2 与本地 HTTP 端口依赖，基于开源 Qt 6 (`PySide6`) 与原生 `QPainter` 矢量控件打造，原生支持直接拖放文件夹 / `.zip` / `.kspkg` / `.json`。
 - **硬件加速 OpenGL 3.3 Core 实时 3D PBR 展厅（4× MSAA）**：零拷贝直读内存网格，支持 GGX 金属粗糙度 + 汽车清漆层 + 棚拍柔光灯带反射 + 菲涅尔透明车窗 + ACES 色调映射；同时支持实时预览 **已安装 AC EVO `.kspkg` 模组**（涂装修改立即可见）与 **本地未转换 AC1 `.kn5` 原车**；内置 360° 自由视角与 6 档预设机位、转台自转、轮毂旋转与前轮转向（`-32° ~ +32°`）、真实 `VehicleLight` 车灯开关、硬件拓扑线框叠加、3 套棚拍光照与材质高亮检查。
 - **六大原创 Pit-Wall 赛道遥测工位**：**车辆转换**、**赛道转换**、**Mod 车库**、**3D 展厅**、**动力工坊**、**涂装材质**。
 - **AC1 → AC EVO 赛道转换器（v0.12.0 新增）**：支持单/多布局 AC1 赛道与实时 `fast_lane.ai` 矢量地图预览，自动转换空间分块静态网格、`surfaces.ini` 路面物理碰撞体（`SurfaceDefinitionData`）、发车格/维修区/计时门、`AISplineData`、SVG + 贴图赛道图与可选官方 SDK 工程目录，并生成**非破坏性** `ac2evo_tracks_registry.kspkg` 注册表覆盖包（绝不修改 Steam 原版 `content.kspkg`）。

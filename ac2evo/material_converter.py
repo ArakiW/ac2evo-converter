@@ -514,7 +514,8 @@ def convert_materials_and_textures(
                 _set_var_float(msg, "Metalness", 1.0)
                 _set_var_vec2(msg, "UVscale", 1.0, 1.0)
             else:
-                opacity = 0.25
+                is_light_glass = any(k in amat.name.lower() for k in ("lightglass", "headlight_glass", "lamp_glass", "lens"))
+                opacity = 0.08 if is_light_glass else 0.22
                 msg.materialType = "VehicleGlass"
                 msg.baseMaterialPath = r"content\cars\common_assets\materials\EXT_WINDOWS.material"
                 msg.blendMode = BLEND_ALPHA_BLEND
@@ -624,9 +625,13 @@ def convert_materials_and_textures(
 
             # Compute AC1 diffuse darkening factor (baked directly into texture RGB since UberVehicleMaterial
             # uses Base_BaseColorMap directly without multiplying by Base_Basecolor!)
+            # Note: AC1 interior leather/dash often sets low ksDiffuse (0.04..0.15) on already-dark textures;
+            # keep a generous floor (>= 0.58) for interior materials so PBR doesn't crush cockpits to pure black!
             rgb_scale = 1.0
             if not is_pitch_black and cat not in ("paint", "light", "glass_ext", "glass_int", "rim", "gloss_black") and max(ks_diffuse, ks_ambient) < 0.22:
-                rgb_scale = max(0.15, min(1.0, (max(ks_diffuse, ks_ambient) / 0.22) ** 1.15))
+                raw_scale = (max(ks_diffuse, ks_ambient) / 0.22) ** 1.15
+                min_floor = 0.58 if (cat == "interior" or any(k in amat.name.lower() for k in ("leather", "alcantara", "seat", "dash", "carpet", "cloth", "fabric", "stwheel", "belt"))) else 0.25
+                rgb_scale = max(min_floor, min(1.0, raw_scale))
 
             # Resolve diffuse/albedo with AC1 detail-texture & cutout-mask handling
             diff_pkg: Optional[str] = None
@@ -728,7 +733,12 @@ def convert_materials_and_textures(
             _set_var_float(msg, "Base_Triplanar", 0.0)
             _set_var_vec3(msg, "Base_TriplanarScale", 1.0, 1.0, 1.0)
             _set_var_float(msg, "Base_TriplanarSharpness", 5.0)
-            _set_var_vec2(msg, "Base_UVscale", 1.0, 1.0)
+            uv_mult = 1.0
+            if "uvmult" in amat.shader.lower():
+                dm = amat.get_float("diffuseMult", 1.0)
+                if 1.2 <= dm <= 64.0:
+                    uv_mult = dm
+            _set_var_vec2(msg, "Base_UVscale", uv_mult, uv_mult)
             _set_var_vec2(msg, "Base_UVoffset", 0.0, 0.0)
 
             em_sum = sum(ks_emissive)
@@ -846,14 +856,18 @@ def convert_materials_and_textures(
             mask_tex_cache[key] = tp
             return tp
 
-        ext_light_cache: Dict[Tuple[int, Tuple[int, int, int], Tuple[int, int, int]], Tuple[str, str]] = {}
+        ext_light_cache: Dict[Tuple[int, Tuple[int, int, int], Tuple[int, int, int], int, int, int], Tuple[str, str]] = {}
         for node_up, (mat_idx, f1_rgb, f2_rgb, col_rgb, role_tag) in exterior_light_meshes.items():
             if mat_idx not in out.mat_map or not (0 <= mat_idx < len(ac1_materials)):
                 continue
             orig_batch, orig_mat_pkg, orig_cat = out.mat_map[mat_idx]
             if orig_cat == "mirror":
                 continue
-            ck = (mat_idx, f1_rgb, f2_rgb)
+            cr, cg, cb = col_rgb
+            rq = int(round(max(0.0, min(1.0, cr)) * 10))
+            gq = int(round(max(0.0, min(1.0, cg)) * 10))
+            bq = int(round(max(0.0, min(1.0, cb)) * 10))
+            ck = (mat_idx, f1_rgb, f2_rgb, rq, gq, bq)
             if ck in ext_light_cache:
                 out.ext_light_mesh_mat_map[node_up] = ext_light_cache[ck]
                 continue
@@ -891,9 +905,11 @@ def convert_materials_and_textures(
             _set_var_float(vlm, "Base_EmissiveIntensity", 0.0)
 
             # Standard Kunos VehicleLight color channels (customized with AC1 lights.ini tint when relevant)
-            cr, cg, cb = col_rgb
-            front_col = (cr, cg, cb) if (f1_rgb[1] > 0 or f1_rgb[2] > 0 or f2_rgb[2] > 0) and "head" in role_tag or "low" in role_tag or "high" in role_tag or "drl" in role_tag else (1.0, 0.98, 0.94)
-            rear_col = (cr, cg, cb) if ("rear" in role_tag or "brake" in role_tag or "rain" in role_tag) else (1.0, 0.02, 0.01)
+            is_head_role = any(k in role_tag for k in ("head", "low", "high", "drl"))
+            is_rear_role = any(k in role_tag for k in ("rear", "brake", "rain"))
+            # Guard front headlights from accidentally inheriting red tint; guard rear/brake from accidental white
+            front_col = (cr, cg, cb) if (is_head_role and not (cr > 0.8 and cg < 0.25 and cb < 0.25)) else (1.0, 0.98, 0.94)
+            rear_col = (cr, cg, cb) if (is_rear_role and not (cr > 0.7 and cg > 0.7 and cb > 0.7)) else (1.0, 0.03, 0.01)
             ind_col = (cr, cg, cb) if "ind" in role_tag else (1.0, 0.305, 0.0)
 
             _set_var_vec4(vlm, "DaylightColor", front_col[0], front_col[1], front_col[2], 0.0)
@@ -910,7 +926,7 @@ def convert_materials_and_textures(
             _set_var_vec4(vlm, "LRSpecialLightColor", rear_col[0], rear_col[1], rear_col[2], 0.0)
             _set_var_vec4(vlm, "RRSpecialLightColor", rear_col[0], rear_col[1], rear_col[2], 0.0)
 
-            vl_stem = sanitize_name(f"ext_lights_{role_tag}_{mat_idx}", max_len=48)
+            vl_stem = sanitize_name(f"ext_lights_{role_tag}_{mat_idx}_{rq}{gq}{bq}", max_len=48)
             vl_pkg = f"{car_root}\\materials\\{vl_stem}.material"
             vl_batch = vl_stem.upper()
             out.material_files[vl_pkg] = vlm.SerializeToString()

@@ -16,6 +16,7 @@ from typing import Dict, List, Optional, Set, Tuple
 import numpy as np
 
 from .ac1_reader import Ac1Kn5, Ac1Mesh, Ac1Node
+from .lights_converter import PopupLightsRig
 from .material_converter import ConvertedMaterialSet
 from .proto_loader import get_message_class
 
@@ -452,15 +453,93 @@ def _recenter_wheel_lods_yz(
     return (cy, cz)
 
 
+_CORNER_TOKEN_ALIASES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("LF", ("LF", "FL")),
+    ("RF", ("RF", "FR")),
+    ("LR", ("LR", "RL")),
+    ("RR", ("RR",)),
+)
+
+
+def _match_corner_token(tokens: List[str], prefixes: Tuple[str, ...]) -> Optional[str]:
+    """Match e.g. DISC_LF / DISC_FL / ORECA_03A_DISC_LF_LADX -> 'LF'."""
+    for suffix, aliases in _CORNER_TOKEN_ALIASES:
+        for pref in prefixes:
+            for al in aliases:
+                exact = f"{pref}_{al}"
+                for t in tokens:
+                    if t == exact or t.endswith(f"_{exact}") or f"_{exact}_" in t or t.startswith(f"{exact}_"):
+                        return suffix
+    return None
+
+
+def _nearest_wheel_corner(
+    pos: np.ndarray,
+    wheel_positions: Dict[str, Tuple[float, float, float]],
+    max_dist: float = 0.52,
+) -> Optional[str]:
+    """Return nearest corner ('LF'|'RF'|'LR'|'RR') to a mesh centroid if within max_dist meters."""
+    if len(pos) == 0 or not wheel_positions:
+        return None
+    c = pos.mean(axis=0)
+    best_suf = None
+    best_d = max_dist
+    for suf in ("LF", "RF", "LR", "RR"):
+        wp = wheel_positions.get(f"WHEEL_{suf}")
+        if wp is None:
+            continue
+        d = float(math.sqrt((c[0] - wp[0]) ** 2 + (c[1] - wp[1]) ** 2 + (c[2] - wp[2]) ** 2))
+        if d < best_d:
+            best_d = d
+            best_suf = suf
+    return best_suf
+
+
+def _split_mesh_by_wheel_corners(
+    pos: np.ndarray,
+    nrm: np.ndarray,
+    uv: np.ndarray,
+    tan4: np.ndarray,
+    idx: np.ndarray,
+    wheel_positions: Dict[str, Tuple[float, float, float]],
+    max_dist: float = 0.55,
+) -> Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Split a combined multi-corner caliper/disc mesh into per-corner ('LF','RF','LR','RR') submeshes."""
+    tris = idx.reshape(-1, 3)
+    if len(tris) == 0:
+        return {}
+    tri_c = pos[tris].mean(axis=1)  # (T, 3)
+    corners = ["LF", "RF", "LR", "RR"]
+    w_arr = np.array([wheel_positions[f"WHEEL_{s}"] for s in corners], dtype=np.float32)  # (4, 3)
+    dists = np.linalg.norm(tri_c[:, None, :] - w_arr[None, :, :], axis=2)  # (T, 4)
+    nearest_i = np.argmin(dists, axis=1)
+    min_d = dists[np.arange(len(tris)), nearest_i]
+
+    out: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    for ci, suf in enumerate(corners):
+        mask = (nearest_i == ci) & (min_d <= max_dist)
+        if not np.any(mask):
+            continue
+        sub_t = tris[mask]
+        uniq, inv = np.unique(sub_t.reshape(-1), return_inverse=True)
+        out[suf] = (pos[uniq], nrm[uniq], uv[uniq], tan4[uniq], inv.astype(np.uint32))
+    return out
+
+
 def _classify_node_part(
     mesh: Ac1Mesh,
     mat_category: str,
     matched_needle_bones: Optional[Dict[str, str]] = None,
     blur_node_names: Optional[Set[str]] = None,
+    popup_bone_map: Optional[Dict[str, str]] = None,
 ) -> Tuple[str, str]:
     """Return (target_mesh_group, bone_name) for an AC1 mesh node.
 
     target_mesh_group is one of: 'skip', 'exterior', 'interior', 'rim_lf', 'rim_rf', 'rim_lr', 'rim_rr'
+    NOTE: Official AC EVO CarRenderer drives:
+      - WHEEL_* & DISC_* together (steering + suspension heave + wheel spin)
+      - TYRE_*  & SUSP_* together (steering + suspension heave, NO spin -> brake calipers & uprights!)
+      - HUB_*   only as non-steering suspension upright base
     """
     tokens = _ancestor_tokens(mesh.node_path)
 
@@ -479,10 +558,41 @@ def _classify_node_part(
             if t in matched_needle_bones:
                 return ("interior", matched_needle_bones[t])
 
-    # Check wheel groups first!
-    for suffix, group in (("LF", "rim_lf"), ("RF", "rim_rf"), ("LR", "rim_lr"), ("RR", "rim_rr")):
-        if f"WHEEL_{suffix}" in tokens or f"RIM_{suffix}" in tokens:
-            return (group, f"WHEEL_{suffix}")
+    # Check pop-up headlight animated bones (deepest ancestor wins for nested chains like HEADLIGHT_L -> HEADLIGHT_L1)
+    if popup_bone_map:
+        for t in reversed(tokens):
+            if t in popup_bone_map:
+                return ("exterior", popup_bone_map[t])
+
+    leaf_up = tokens[-1] if tokens else ""
+    is_disc_mesh = (
+        mat_category == "disc"
+        or any(k in leaf_up for k in ("BRAKEDISC", "BRAKE_DISC", "BRAKE_DISK", "ROTOR"))
+        or _match_corner_token(tokens, ("DISC", "ROTOR", "BRAKEDISC", "BRAKE_DISC", "BRAKE_DISK")) is not None
+    )
+    is_caliper_mesh = (
+        mat_category == "caliper"
+        or any(k in leaf_up for k in ("CALIPER", "BREMBO", "BRAKE_PAD", "BRAKEPAD"))
+    )
+
+    # Brake discs (even when AC1 parented them inside WHEEL_LF like Ferrari 499P / Pagani rear) -> exterior DISC_*
+    if is_disc_mesh and not is_caliper_mesh:
+        suf = _match_corner_token(tokens, ("DISC", "ROTOR", "WHEEL", "HUB", "SUSP"))
+        if suf:
+            return ("exterior", f"DISC_{suf}")
+        return ("exterior", "DISC_AUTO")
+
+    # Brake calipers / pads (even if accidentally placed under WHEEL_*) -> exterior SUSP_* (steers without spinning!)
+    if is_caliper_mesh:
+        suf = _match_corner_token(tokens, ("CALIPER", "SUSP", "HUB", "WHEEL"))
+        if suf:
+            return ("exterior", f"SUSP_{suf}")
+        return ("exterior", "SUSP_AUTO")
+
+    # Check wheel groups (rim + tyre)!
+    wheel_suf = _match_corner_token(tokens, ("WHEEL", "RIM"))
+    if wheel_suf:
+        return (f"rim_{wheel_suf.lower()}", f"WHEEL_{wheel_suf}")
 
     # Check steering wheel -> interior STEER_BASE
     if any(t in ("STEER_HR", "STEER_LR", "STEERING_WHEEL", "STEER_BASE") or t.startswith("STEER_HR") for t in tokens):
@@ -492,12 +602,10 @@ def _classify_node_part(
     if any(t in ("COCKPIT_HR", "INT_BASE", "INTERIOR") or t.startswith("COCKPIT_HR") for t in tokens):
         return ("interior", "COCKPIT_HR")
 
-    # Check brake discs / hubs / suspension -> exterior attached to HUB_* / DISC_*
-    for suffix in ("LF", "RF", "LR", "RR"):
-        if f"DISC_{suffix}" in tokens:
-            return ("exterior", f"DISC_{suffix}")
-        if f"HUB_{suffix}" in tokens or f"SUSP_{suffix}" in tokens or f"CALIPER_{suffix}" in tokens:
-            return ("exterior", f"HUB_{suffix}")
+    # Check hubs / suspension knuckles -> exterior SUSP_* (official AC EVO steering caliper/knuckle bone!)
+    susp_suf = _match_corner_token(tokens, ("SUSP", "CALIPER", "HUB", "KNUCKLE", "UPRIGHT"))
+    if susp_suf:
+        return ("exterior", f"SUSP_{susp_suf}")
 
     # Interior-categorized materials outside COCKPIT_HR stay in exterior CAR_BODY so they are visible from outside too
     return ("exterior", "CAR_BODY")
@@ -864,6 +972,7 @@ def convert_meshes(
     display_mesh_paths: Optional[Set[str]] = None,
     skip_mesh_paths: Optional[Set[str]] = None,
     blur_node_names: Optional[Set[str]] = None,
+    popup_rig: Optional[PopupLightsRig] = None,
 ) -> ConvertedMeshes:
     """Convert AC1 KN5 LODs + collider into official AC EVO .mesh protobufs."""
     out = ConvertedMeshes()
@@ -873,6 +982,7 @@ def convert_meshes(
     disp_paths = set(display_mesh_paths or set())
     skip_paths = set(skip_mesh_paths or set())
     blur_up = {b.upper() for b in (blur_node_names or set())}
+    popup_bone_map: Dict[str, str] = dict(popup_rig.bone_name_map) if popup_rig else {}
 
     # 1. Discover wheel centers & full node matrices (for tilt-free spin axis alignment!)
     default_wheels = {
@@ -899,7 +1009,8 @@ def convert_meshes(
         out.steer_matrix = _translation_matrix(out.steer_pivot)
     out.steer_rim_center = out.steer_pivot
 
-    # Build standard AC EVO exterior skeleton (MIRROR_1 = Left +X, MIRROR_2 = Right -X, verified on official cars!)
+    # Build standard AC EVO exterior skeleton (matching official 288 GTO / 296 GT3 / Giulia GTAm / RX-7 FD:
+    # HUB_* -> SUSP_* (steering caliper/knuckle), WHEEL_* (rim), TYRE_* (tyre), DISC_* (spinning rotor)!)
     ident = np.eye(4, dtype=np.float32)
     ext_bones: List[Tuple[str, str, np.ndarray]] = [
         ("CAR_BODY", "", ident),
@@ -909,9 +1020,16 @@ def convert_meshes(
     for suffix in ("LF", "RF", "LR", "RR"):
         wpos = out.wheel_positions[f"WHEEL_{suffix}"]
         ext_bones.append((f"HUB_{suffix}", "CAR_BODY", _translation_matrix(wpos)))
+        ext_bones.append((f"SUSP_{suffix}", f"HUB_{suffix}", ident))
         ext_bones.append((f"WHEEL_{suffix}", f"HUB_{suffix}", ident))
         ext_bones.append((f"TYRE_{suffix}", f"HUB_{suffix}", ident))
         ext_bones.append((f"DISC_{suffix}", f"HUB_{suffix}", ident))
+    if popup_rig and popup_rig.bones:
+        existing_ext_names = {b[0].upper() for b in ext_bones}
+        for bname, bpar, bmat in popup_rig.bones:
+            if bname.upper() not in existing_ext_names:
+                ext_bones.append((bname, bpar, bmat))
+                existing_ext_names.add(bname.upper())
 
     int_bones: List[Tuple[str, str, np.ndarray]] = [
         ("COCKPIT_HR", "", ident),
@@ -1027,7 +1145,7 @@ def convert_meshes(
                 m_info = ("EXT_SKIN", mat_set.primary_skin_mat_path, "generic")
 
             batch_name, mat_path, mat_cat = m_info
-            grp, bone = _classify_node_part(km, mat_cat, out.matched_needle_bones, blur_up)
+            grp, bone = _classify_node_part(km, mat_cat, out.matched_needle_bones, blur_up, popup_bone_map)
             if grp == "skip":
                 continue
 
@@ -1133,12 +1251,45 @@ def convert_meshes(
                     steer_verts_lod0.append(pos)
             else:
                 pos, nrm, uv, tan4, idx = _transform_mesh_to_space(km, None)
+                if len(pos) < 3 or len(idx) < 3:
+                    continue
                 eb_name, em_path = batch_name, mat_path
                 if mat_set.ext_light_mesh_mat_map:
-                    for tok in reversed(_ancestor_tokens(km.node_path)):
-                        if tok in mat_set.ext_light_mesh_mat_map:
-                            eb_name, em_path = mat_set.ext_light_mesh_mat_map[tok]
-                            break
+                    toks_ext = _ancestor_tokens(km.node_path)
+                    # Prefer exact leaf match before parent group (prevents body submeshes inheriting parent light!)
+                    matched_light = mat_set.ext_light_mesh_mat_map.get(toks_ext[-1]) if toks_ext else None
+                    if matched_light is None and len(toks_ext) >= 2:
+                        cand_light = mat_set.ext_light_mesh_mat_map.get(toks_ext[-2])
+                        if cand_light is not None and (len(idx) // 3) <= 4500:
+                            matched_light = cand_light
+                    if matched_light is not None:
+                        eb_name, em_path = matched_light
+
+                # Resolve spatial auto-corner assignment for un-suffixed brake discs / calipers!
+                if bone in ("DISC_AUTO", "SUSP_AUTO"):
+                    b_prefix = "DISC" if bone == "DISC_AUTO" else "SUSP"
+                    span_x = float(pos[:, 0].max() - pos[:, 0].min())
+                    span_z = float(pos[:, 2].max() - pos[:, 2].min())
+                    if span_x > 0.70 or span_z > 0.90:
+                        # Combined multi-corner brake/caliper mesh -> split cleanly per wheel corner!
+                        corner_parts = _split_mesh_by_wheel_corners(pos, nrm, uv, tan4, idx, out.wheel_positions)
+                        if corner_parts:
+                            for csuf, cdata in corner_parts.items():
+                                c_bname = "EXT_DISC" if b_prefix == "DISC" else eb_name
+                                ext_acc.add(c_bname, em_path, *cdata, bone_name=f"{b_prefix}_{csuf}")
+                            continue
+                        bone = "CAR_BODY"
+                    else:
+                        near_suf = _nearest_wheel_corner(pos, out.wheel_positions, max_dist=0.52)
+                        bone = f"{b_prefix}_{near_suf}" if near_suf else "CAR_BODY"
+                elif bone.startswith("SUSP_") and mat_cat != "caliper":
+                    # Guard against inboard wishbone/suspension arms stretching toward chassis centerline (|x| < 0.30):
+                    # keep chassis-spanning arms on static HUB_* so they don't rotate around kingpin when steering!
+                    if float(np.min(np.abs(pos[:, 0]))) < 0.30 and float(pos[:, 0].max() - pos[:, 0].min()) > 0.28:
+                        bone = bone.replace("SUSP_", "HUB_")
+
+                if bone.startswith("DISC_") and eb_name != "EXT_DISC" and mat_cat == "disc":
+                    eb_name = "EXT_DISC"
                 ext_acc.add(eb_name, em_path, pos, nrm, uv, tan4, idx, bone_name=bone)
 
         if not ext_acc.is_empty:

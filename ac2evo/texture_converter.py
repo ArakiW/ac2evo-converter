@@ -561,8 +561,24 @@ def bake_ac1_detail_albedo(
         out_rgb = tinted * (1.0 - diff_a) + diff_rgb * diff_a
         out_a = np.ones_like(diff_a)
     else:
-        tinted = diff_rgb * det_mean[None, None, :]
-        out_rgb = tinted * (1.0 - diff_a) + diff_rgb * diff_a
+        # Detect AC1 grayscale AO maps (e.g. INT_leather_AO.dds) baked with dark leather/fabric detail:
+        # normalizing AO highlights and avoiding double-darkening prevents crushed pitch-black cockpits.
+        chroma = float(np.abs(diff_rgb[:, :, 0] - diff_rgb[:, :, 1]).mean() + np.abs(diff_rgb[:, :, 1] - diff_rgb[:, :, 2]).mean())
+        is_ao_like = (chroma < 0.04) and (float(diff_a.mean()) < 0.15)
+        if is_ao_like:
+            # Measure non-black mapped UV pixels (exclude black padding gutters!)
+            lum = diff_rgb.max(axis=2)
+            mapped = lum[lum > 0.04]
+            p95 = float(np.percentile(mapped, 95)) if len(mapped) > 32 else float(np.percentile(lum, 95))
+            ao_gain = (1.0 / max(0.55, p95)) if p95 > 0.15 else 1.0
+            ao_rgb = np.clip(diff_rgb * min(ao_gain, 1.80), 0.0, 1.0)
+            # Lift dark detail mean gently so sRGB->linear doesn't crush charcoal leather to zero
+            det_eff = np.maximum(det_mean, 0.24) if float(det_mean.max()) < 0.45 else det_mean
+            tinted = ao_rgb * det_eff[None, None, :]
+            out_rgb = tinted * (1.0 - diff_a) + diff_rgb * diff_a
+        else:
+            tinted = diff_rgb * det_mean[None, None, :]
+            out_rgb = tinted * (1.0 - diff_a) + diff_rgb * diff_a
         out_a = np.ones_like(diff_a)
 
     if rgb_scale < 0.99:

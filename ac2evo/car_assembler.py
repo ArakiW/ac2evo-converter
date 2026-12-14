@@ -28,7 +28,9 @@ from .instruments_converter import (
 from .kspkg import KsPkgWriter
 from .lights_converter import (
     ExteriorLightDiscovery,
+    PopupLightsRig,
     build_car_lighting_system,
+    build_popup_headlight_rig,
     discover_exterior_lights,
     populate_actor_physical_lights,
 )
@@ -189,6 +191,7 @@ def _build_actor_and_scene(
     is_race_car: bool = False,
     display_size: Tuple[int, int] = (1024, 512),
     lights_info: Optional[ExteriorLightDiscovery] = None,
+    popup_lights_anim_path: Optional[str] = None,
 ) -> Tuple[bytes, bytes]:
     ActorData = get_message_class("ActorData")
     SceneData = get_message_class("SceneData")
@@ -458,6 +461,15 @@ def _build_actor_and_scene(
     c.driver_animation_blendings.head_look_left_deg = 25.0
     c.driver_animation_blendings.head_look_right_deg = 25.0
     c.driver_animation_blendings.neck_movement_percent = 0.5
+
+    # Pop-up headlights exterior animation (matches official ks_ferrari_288_gto & ks_mazda_rx7_fd!)
+    if popup_lights_anim_path:
+        la = c.car_animations.lights.animations.add()
+        la.path = popup_lights_anim_path
+        c.car_animations.lights.speed_multiplier = 2.0
+        pt_enum = c.car_animations.lights.DESCRIPTOR.fields_by_name["play_type"].enum_type
+        pt_vals = {v.name: v.number for v in pt_enum.values}
+        c.car_animations.lights.play_type = pt_vals.get("SequentialSimple", 0)
 
     # Scene file wrapping the actor
     scene = SceneData()
@@ -797,6 +809,7 @@ def convert_ac1_car_to_evo(
             k: (s.material_id, s.f1_rgb, s.f2_rgb, s.color_rgb, s.role_tag)
             for k, s in ext_lights.mesh_specs.items()
         }
+        popup_rig: Optional[PopupLightsRig] = build_popup_headlight_rig(lod0_kn5, car.popup_lights_anim)
 
         # Collect ALL high-speed blurred wheel node names from AC1 blurred_objects.ini (prevents ghosting!)
         blur_node_names = set()
@@ -870,6 +883,7 @@ def convert_ac1_car_to_evo(
             display_mesh_paths=disp_info.primary_mesh_paths,
             skip_mesh_paths=disp_info.overlay_skip_paths,
             blur_node_names=blur_node_names,
+            popup_rig=popup_rig,
         )
         all_warnings.extend(meshes.warnings)
 
@@ -943,6 +957,11 @@ def convert_ac1_car_to_evo(
         extra_files[f"{car_root}\\animations\\{car_id}_driver_position.animation"] = base_pose_bytes
         extra_files[f"{car_root}\\animations\\{car_id}_driver_steer.animation"] = steer_anim_bytes
 
+        popup_anim_pkg_path: Optional[str] = None
+        if popup_rig and popup_rig.animation_bytes:
+            popup_anim_pkg_path = f"{car_root}\\animations\\{car_id}_ext_lights.animation"
+            extra_files[popup_anim_pkg_path] = popup_rig.animation_bytes
+
         # Coherent UI digital cockpit display files (HTML/CSS/JS bound to ModelCurrentCar)
         display_size = (512, 512) if disp_info.screen_aspect < 1.35 else (1024, 512)
         if meshes.has_display_mesh and mat_set.primary_display_mat_path:
@@ -978,6 +997,7 @@ def convert_ac1_car_to_evo(
             is_race_car=(p1 == 1),
             display_size=display_size,
             lights_info=ext_lights,
+            popup_lights_anim_path=popup_anim_pkg_path,
         )
         preset_files = _build_presets_and_skins(car_id, display_name, brand, meshes, mat_set, phys)
         inst_files = _build_instruments_and_tests(

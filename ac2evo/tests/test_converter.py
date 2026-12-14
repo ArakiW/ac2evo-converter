@@ -1198,6 +1198,111 @@ class TestAc2EvoCore(unittest.TestCase):
             self.assertIsNotNone(evo_png)
             self.assertTrue(evo_png.startswith(b"\x89PNG\r\n\x1a\n"))
 
+    def test_v0150_lights_giant_body_guard_and_popup_rig(self):
+        """Regression guard for v0.15.0:
+        1) Ferrari 499P body mesh never bound as VehicleLight (total light tris < 4000)
+        2) Ferrari 512TR pop-up lights.ksanim converts to official AnimationData + LIGHT_L/LIGHT_R bones
+           and front headlights keep warm halogen color (not red).
+        3) Pagani & 499P emit official SUSP_LF..RR caliper bones and DISC_LF..RR rotor bones.
+        """
+        import numpy as np
+        from ac2evo.ac1_reader import load_ac1_car
+        from ac2evo.lights_converter import build_popup_headlight_rig, discover_exterior_lights
+        from ac2evo.material_converter import convert_materials_and_textures
+        from ac2evo.mesh_converter import convert_meshes
+
+        env = detect_environment()
+        if not (env.ac1_cars_dir and (env.sdk_editor_exe or env.evo_game_exe)):
+            self.skipTest("AC1 & AC EVO installations required")
+        get_message_class("AnimationData", env.sdk_editor_exe or env.evo_game_exe)
+        MeshData = get_message_class("MeshData")
+        AnimationData = get_message_class("AnimationData")
+
+        # 1. Ferrari 499P: guard against 104k-tri body becoming VehicleLight + extract 4 discs & calipers
+        p499 = env.ac1_cars_dir / "ac_friends_ferrari_499p_lmh"
+        if p499.is_dir():
+            c499 = load_ac1_car(p499, max_lods=1)
+            try:
+                kn5 = c499.kn5_lods[0][1]
+                el = discover_exterior_lights(c499, kn5)
+                self.assertNotIn("DAY_REAR", el.mesh_specs)
+                self.assertNotIn("SKIN_LIGHTS", el.mesh_specs)
+                self.assertNotIn("NUMBERPLATE", el.mesh_specs)
+                self.assertTrue(el.has_front_lights)
+                self.assertTrue(el.has_brake_lights)
+                ext_lm = {k: (s.material_id, s.f1_rgb, s.f2_rgb, s.color_rgb, s.role_tag) for k, s in el.mesh_specs.items()}
+                ms = convert_materials_and_textures(
+                    "test_499p", kn5.materials, {k: v.data for k, v in kn5.textures.items()}, c499.skin_textures,
+                    max_tex_dim=128, exterior_light_meshes=ext_lm,
+                )
+                cm = convert_meshes("test_499p", c499.kn5_lods, None, ms)
+                md = MeshData()
+                md.ParseFromString(cm.files["content\\cars\\test_499p\\meshes\\test_499p_exterior.mesh"])
+                lod0 = md.lods[0]
+                bnames = [b.name for b in lod0.bones]
+                for suf in ("LF", "RF", "LR", "RR"):
+                    self.assertIn(f"SUSP_{suf}", bnames)
+                    self.assertIn(f"DISC_{suf}", bnames)
+                bidx = np.asarray(lod0.boneIndices, dtype=np.float32).reshape(-1, 4)[:, 0].astype(int)
+                # All 4 calipers on SUSP_* and all 4 discs on DISC_*!
+                for suf in ("LF", "RF", "LR", "RR"):
+                    self.assertGreater(int(np.sum(bidx == bnames.index(f"SUSP_{suf}"))), 100)
+                    self.assertGreater(int(np.sum(bidx == bnames.index(f"DISC_{suf}"))), 100)
+                # No VehicleLight batch should exceed 6000 tris!
+                for bt in lod0.batches:
+                    if "EXT_LIGHTS_" in bt.name.upper():
+                        self.assertLessEqual(bt.indexCount // 3, 6000)
+            finally:
+                c499.cleanup()
+
+        # 2. Ferrari 512TR: pop-up headlight ksanim -> official AnimationData + warm halogen headlights
+        p512 = env.ac1_cars_dir / "a3dr_ferrari_512tr_s1"
+        if p512.is_dir():
+            c512 = load_ac1_car(p512, max_lods=1)
+            try:
+                kn5 = c512.kn5_lods[0][1]
+                self.assertIsNotNone(c512.popup_lights_anim)
+                rig = build_popup_headlight_rig(kn5, c512.popup_lights_anim)
+                self.assertIsNotNone(rig)
+                self.assertIn("LIGHT_L", rig.bone_name_map)
+                self.assertIn("LIGHT_R", rig.bone_name_map)
+                ad = AnimationData()
+                ad.ParseFromString(rig.animation_bytes)
+                self.assertEqual(len(ad.takes), 1)
+                tr_names = {t.bone for t in ad.takes[0].tracks}
+                self.assertTrue({"CAR_BODY", "LIGHT_L", "LIGHT_R"}.issubset(tr_names))
+                el = discover_exterior_lights(c512, kn5)
+                hl = el.mesh_specs.get("LIGHTS_HEADLIGHT_L")
+                self.assertIsNotNone(hl)
+                self.assertGreater(hl.color_rgb[1], 0.50)  # Warm halogen white/yellow, NOT red!
+            finally:
+                c512.cleanup()
+
+    def test_v0150_native_evo_mod_bc7_showroom(self):
+        """Verify custom/native AC EVO mods (BC7 textures + custom tyres in base_meshes) open cleanly in 3D Showroom."""
+        from ac2evo.showroom import build_evo_car_showroom, decode_showroom_texture_gpu
+
+        env = detect_environment()
+        skoda_pkg = env.mods_dir / "kgt_skoda_kodiaq_gt_22r.kspkg"
+        if not skoda_pkg.is_file():
+            self.skipTest("kgt_skoda_kodiaq_gt_22r.kspkg not installed")
+        sc = build_evo_car_showroom("kgt_skoda_kodiaq_gt_22r", env)
+        parts = {m["part"] for m in sc.manifest["meshes"]}
+        self.assertIn("exterior", parts)
+        self.assertIn("disc_lf", parts)
+        self.assertIn("caliper_lf", parts)
+        self.assertIn("wheel_lf", parts)
+        kr_pool = {}
+        bc7_count = 0
+        for m in sc.manifest["materials"]:
+            ti = m.get("tex_idx")
+            if ti is not None:
+                g = decode_showroom_texture_gpu(sc, ti, env, kr_pool=kr_pool, max_dim=1024)
+                self.assertIsNotNone(g)
+                if g[2] == "BC7":
+                    bc7_count += 1
+        self.assertGreater(bc7_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

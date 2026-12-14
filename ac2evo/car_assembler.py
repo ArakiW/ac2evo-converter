@@ -884,6 +884,7 @@ def convert_ac1_car_to_evo(
             skip_mesh_paths=disp_info.overlay_skip_paths,
             blur_node_names=blur_node_names,
             popup_rig=popup_rig,
+            susp_ini=car.get_ini("suspensions.ini"),
         )
         all_warnings.extend(meshes.warnings)
 

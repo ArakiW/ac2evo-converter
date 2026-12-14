@@ -340,14 +340,23 @@ def _mat4_look_at(eye: np.ndarray, target: np.ndarray, up: np.ndarray) -> np.nda
     return m
 
 
-def _mat4_wheel(pivot: Tuple[float, float, float], steer_rad: float, spin_rad: float) -> np.ndarray:
+def _mat4_wheel(
+    pivot: Tuple[float, float, float],
+    steer_rad: float,
+    spin_rad: float,
+    steer_pivot: Optional[Tuple[float, float, float]] = None,
+) -> np.ndarray:
     cy, sy = math.cos(steer_rad), math.sin(steer_rad)
     cx, sx = math.cos(spin_rad), math.sin(spin_rad)
-    # Row-major: T(pivot) @ Ry(steer) @ Rx(spin)
+    sp = steer_pivot if steer_pivot is not None else pivot
+    ox = pivot[0] - sp[0]
+    oy = pivot[1] - sp[1]
+    oz = pivot[2] - sp[2]
+    # Row-major 2-level kingpin kinematics: T(steer_pivot) @ Ry(steer) @ T(pivot - steer_pivot) @ Rx(spin)
     m = np.eye(4, dtype=np.float32)
-    m[0, 0] = cy;   m[0, 1] = sy * sx; m[0, 2] = sy * cx; m[0, 3] = pivot[0]
-    m[1, 0] = 0.0;  m[1, 1] = cx;      m[1, 2] = -sx;     m[1, 3] = pivot[1]
-    m[2, 0] = -sy;  m[2, 1] = cy * sx; m[2, 2] = cy * cx; m[2, 3] = pivot[2]
+    m[0, 0] = cy;   m[0, 1] = sy * sx; m[0, 2] = sy * cx; m[0, 3] = sp[0] + cy * ox + sy * oz
+    m[1, 0] = 0.0;  m[1, 1] = cx;      m[1, 2] = -sx;     m[1, 3] = sp[1] + oy
+    m[2, 0] = -sy;  m[2, 1] = cy * sx; m[2, 2] = cy * cx; m[2, 3] = sp[2] - sy * ox + cy * oz
     return m
 
 
@@ -663,6 +672,7 @@ class CarShowroomGLWidget(QOpenGLWidget):
                     "id": md["id"],
                     "part": md["part"],
                     "pivot": tuple(md["pivot"]),
+                    "steer_pivot": tuple(md.get("steer_pivot") or md["pivot"]),
                     "vao": vao,
                     "vbo": vbo,
                     "ibo": ibo,
@@ -827,11 +837,13 @@ class CarShowroomGLWidget(QOpenGLWidget):
         if part.startswith("wheel_") or part.startswith("disc_"):
             is_front = part.endswith("_lf") or part.endswith("_rf")
             steer = math.radians(self.steer_deg) if is_front else 0.0
-            return _mat4_wheel(gm["pivot"], steer, self._wheel_spin_angle)
+            sp = gm.get("steer_pivot") if is_front else None
+            return _mat4_wheel(gm["pivot"], steer, self._wheel_spin_angle, steer_pivot=sp)
         if part.startswith("caliper_"):
             is_front = part.endswith("_lf") or part.endswith("_rf")
             steer = math.radians(self.steer_deg) if is_front else 0.0
-            return _mat4_wheel(gm["pivot"], steer, 0.0)
+            sp = gm.get("steer_pivot") if is_front else None
+            return _mat4_wheel(gm["pivot"], steer, 0.0, steer_pivot=sp)
         if gm.get("popup_anim") is not None:
             # Smoothstep ease-in-out on _popup_t
             t = self._popup_t

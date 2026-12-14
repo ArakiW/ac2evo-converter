@@ -12,7 +12,7 @@
   &nbsp;|&nbsp;
   <a href="https://www.bilibili.com/video/BV1HcCmzFE8H/"><strong>Bilibili (中文演示 · BV1HcCmzFE8H)</strong></a>
   &nbsp;|&nbsp;
-  <a href="https://github.com/ArakiW/ac2evo-converter/releases"><strong>Download Portable EXE (v0.15.0)</strong></a>
+  <a href="https://github.com/ArakiW/ac2evo-converter/releases"><strong>Download Portable EXE (v0.15.1)</strong></a>
 </p>
 
 <p align="center">
@@ -20,11 +20,11 @@
 </p>
 
 <p align="center">
-  <img src="docs/showroom_popup_512tr_v0150.png" alt="ac2evo Studio v0.15.0 — Live Pop-Up Headlights & Crystal-Clear Interior in OpenGL 3.3 Showroom (Ferrari 512 TR)" width="49%">
-  <img src="docs/showroom_steer_sync_v0150.png" alt="ac2evo Studio v0.15.0 — Synchronized Steering Knuckle, Brembo Caliper, Brake Rotor & Wheel Spin (Pagani Huayra BC)" width="49%">
+  <img src="docs/showroom_f1_kingpin_v0151.png" alt="ac2evo Studio v0.15.1 — True Inboard 3D Kingpin Steering Axis on Open-Wheel F1 Wishbones (Aston Martin AMR24)" width="49%">
+  <img src="docs/showroom_popup_512tr_v0150.png" alt="ac2evo Studio — Live Pop-Up Headlights & Crystal-Clear Interior in OpenGL 3.3 Showroom (Ferrari 512 TR)" width="49%">
 </p>
 <p align="center">
-  <img src="docs/studio_showroom_pagani_v0140.png" alt="ac2evo Studio — Pure Native Qt 6 + OpenGL 3.3 3D PBR Showroom (Pagani Huayra BC)" width="49%">
+  <img src="docs/showroom_steer_sync_v0150.png" alt="ac2evo Studio — Synchronized Steering Knuckle, Brembo Caliper, Brake Rotor & Wheel Spin (Pagani Huayra BC)" width="49%">
   <img src="docs/studio_dyno_v0140.png" alt="ac2evo Studio — Native Qt 6 Workshop Dyno & Tuning Lab" width="49%">
 </p>
 
@@ -53,7 +53,7 @@ Before running the converter, make sure you have installed via **Steam**:
 
 #### Option 1: Portable Windows EXE (Recommended — No Python Needed)
 
-1. Download the latest `AC2EVO_Converter_v0.15.0_win64.zip` from **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)**.
+1. Download the latest `AC2EVO_Converter_v0.15.1_win64.zip` from **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)**.
 2. **Extract the full archive** to any folder (keep `AC2EVO_Converter.exe` next to its `_internal` folder).
 3. Double-click `AC2EVO_Converter.exe` to launch **ac2evo Studio** — a **100% pure native Qt 6 + OpenGL 3.3 desktop application** (zero browser, zero Microsoft Edge, zero WebView2, zero local HTTP ports; pass `--legacy-tk` for classic Tkinter).
 4. Drag-and-drop AC1 car/track **folders**, `.zip` archives, or ready `.kspkg` / `.json` mods directly onto the window, or pick from your scanned local AC1 library.
@@ -96,7 +96,9 @@ python -m ac2evo convert ks_pagani_huayra_bc --workspace
 python scripts/build_release_package.py
 ```
 
-### ✨ Core Highlights (v0.15.0)
+### ✨ Core Highlights (v0.15.1)
+
+- **True 3D Inboard Kingpin Steering Axis (`HUB_LF`/`HUB_RF` vs `WHEEL_LF`/`WHEEL_RF`, New in v0.15.1)**: Matches official AC EVO open-wheel (`ks_ferrari_sf_25`) and GT/road (`296 GT3`, `Giulia GTAm`, `RX-7 FD`) bone hierarchy — automatically detects exposed front wishbone outer balljoint tips on F1/open-wheel cars (with `suspensions.ini` `WBTYRE_TOP`/`WBTYRE_BOTTOM` fallback for road/GT cars), places `HUB_LF`/`HUB_RF` at the true inboard kingpin while keeping `SUSP_*`/`WHEEL_*`/`TYRE_*`/`DISC_*` at `local = wheel - kingpin`, guards chassis-spanning tie-rods on `CAR_BODY`, and upgrades the 3D Showroom to true 2-level kingpin kinematics (`T(kingpin) · Ry(steer) · T(wheel - kingpin) · Rx(spin)`) so F1 brake ducts & wheel brows never detach from or clip through carbon wishbones at full lock.
 
 - **Official Pop-Up Headlight Animations (`lights.ksanim` → `car_animations.lights`, New in v0.15.0)**: Converts AC1 `animations/lights.ksanim` (v1 & v2) directly into official AC EVO `<car>_ext_lights.animation` (`AnimationData`), preserves pop-up headlight bones on `exterior.mesh`, wires `ActorData.car.car_animations.lights`, and animates pop-up pods smoothly open/closed in the live 3D Showroom (verified on Ferrari 512 TR, Ferrari F40, Lamborghini Countach, Mazda RX-7, and Toyota AE86).
 - **Synchronized Steering Axis, Calipers (`SUSP_*`), Brake Rotors (`DISC_*`) & Wheels (New in v0.15.0)**: Emits the full official 5-bone-per-corner suspension rig (`HUB_*` → `SUSP_*`, `DISC_*`, `WHEEL_*`, `TYRE_*`), auto-assigns/splits brake discs and calipers onto `DISC_*` & `SUSP_*` so calipers steer with the wheel without spinning while rotors steer & spin coaxially in both AC EVO in-game and the 3D Showroom.
@@ -146,7 +148,7 @@ python scripts/build_release_package.py
 
 #### 方式一：下载绿色免安装 EXE（推荐，无需 Python）
 
-1. 前往 **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)** 下载最新 `AC2EVO_Converter_v0.15.0_win64.zip`。
+1. 前往 **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)** 下载最新 `AC2EVO_Converter_v0.15.1_win64.zip`。
 2. **完整解压**到任意目录（保持 `AC2EVO_Converter.exe` 与同级 `_internal` 文件夹在一起）。
 3. 双击 `AC2EVO_Converter.exe` 启动 **100% 纯原生 Qt 6 + OpenGL 3.3 桌面客户端** `ac2evo Studio`（零浏览器、零微软 Edge、零 WebView2、零本地端口；如需旧版 Tkinter 界面，可带 `--legacy-tk` 参数运行）。
 4. 支持直接把 AC1 车辆/赛道**整个文件夹**、`.zip` 或成品 `.kspkg` / `.json` 拖进窗口安装或预选，也可在左侧本地库批量勾选一键转换。
@@ -189,7 +191,9 @@ python -m ac2evo convert ks_pagani_huayra_bc --workspace
 python scripts/build_release_package.py
 ```
 
-### ✨ 当前版本核心特性（v0.15.0）
+### ✨ 当前版本核心特性（v0.15.1）
+
+- **真实 3D 内侧主销转向轴（`HUB_LF`/`HUB_RF` 与 `WHEEL_LF`/`WHEEL_RF` 分离，v0.15.1 修复）**：完全对齐官方 AC EVO 开轮（`SF-25`）与跑车（`296 GT3`、`Giulia GTAm`、`RX-7 FD`）骨骼层级——自动探测 F1/开轮车暴露前双叉臂外球头 3D 坐标（房车/跑车自动回退至 `suspensions.ini` `WBTYRE_TOP`/`WBTYRE_BOTTOM` 主销线），将 `HUB_LF`/`HUB_RF` 放在真实内侧主销轴、子节点 `SUSP_*`/`WHEEL_*`/`TYRE_*`/`DISC_*` 保持 `local = wheel - kingpin` 相对偏置，并防止跨底盘转向拉杆随轮摆动；3D 展厅同步升级为两级主销运动学（`T(kingpin) · Ry(steer) · T(wheel - kingpin) · Rx(spin)`），彻底修复 F1 满舵转向时碳纤维刹车风道/轮眉脱离悬空或穿模插穿上下叉臂的问题。
 
 - **官方跳灯动画全链路支持（v0.15.0 新增）**：自动解析 AC1 `animations/lights.ksanim`（v1/v2），转换为官方标准 AC EVO `<car>_ext_lights.animation` 并绑定 `ActorData.car.car_animations.lights` 与 `exterior.mesh` 跳灯骨骼，同时在 3D 展厅切换「车灯 / 跳灯开关」时实时平滑开合（已实测法拉利 512 TR、F40、兰博基尼 Countach、马自达 RX-7、丰田 AE86）。
 - **转向轴 / 刹车卡钳（`SUSP_*`）/ 刹车盘（`DISC_*`）/ 轮毂轮胎 100% 同步联动（v0.15.0 修复）**：补齐官方 5 骨骼单轮结构（`HUB_*` → `SUSP_*`、`DISC_*`、`WHEEL_*`、`TYRE_*`），并自动将卡钳绑定到 `SUSP_*`、刹车盘绑定到 `DISC_*`，彻底解决游戏内与 3D 展厅中转向时卡钳/刹车盘与轮胎轮毂脱节及轮毂不转的问题。

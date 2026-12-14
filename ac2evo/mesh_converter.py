@@ -15,7 +15,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
-from .ac1_reader import Ac1Kn5, Ac1Mesh, Ac1Node
+from .ac1_reader import Ac1Kn5, Ac1Mesh, Ac1Node, parse_float_str, parse_vec3_str
 from .lights_converter import PopupLightsRig
 from .material_converter import ConvertedMaterialSet
 from .proto_loader import get_message_class
@@ -27,6 +27,7 @@ class ConvertedMeshes:
     bounds_min: Tuple[float, float, float] = (-0.9, 0.0, -2.2)
     bounds_max: Tuple[float, float, float] = (0.9, 1.3, 2.2)
     wheel_positions: Dict[str, Tuple[float, float, float]] = field(default_factory=dict)
+    kingpin_positions: Dict[str, Tuple[float, float, float]] = field(default_factory=dict)
     steer_pivot: Tuple[float, float, float] = (0.32, 0.80, 0.35)
     steer_rim_center: Tuple[float, float, float] = (0.32, 0.80, 0.35)
     steer_matrix: np.ndarray = field(default_factory=lambda: np.eye(4, dtype=np.float32))
@@ -962,6 +963,154 @@ def inspect_ac1_wheel_dimensions(
     }
 
 
+def compute_front_kingpin_positions(
+    kn5: Ac1Kn5,
+    wheel_positions: Dict[str, Tuple[float, float, float]],
+    susp_ini: Optional[Dict[str, Dict[str, str]]] = None,
+) -> Dict[str, Tuple[float, float, float]]:
+    """Compute true inboard 3D front kingpin / steering axis positions for HUB_LF and HUB_RF.
+
+    Matches official AC EVO open-wheel (SF-25) & road/GT (296 GT3, Giulia GTAm, RX-7 FD) rigging
+    where `HUB_LF/RF` sits at the inboard kingpin pivot and `SUSP_*/WHEEL_*/TYRE_*/DISC_*` are
+    children at `local = wheel_pos - kingpin_pos`.
+
+    Priority:
+      1. 3D exposed front wishbone outer balljoint tips (open-wheel F1 / Formula / exposed arms)
+      2. AC1 `suspensions.ini [FRONT]` `WBTYRE_TOP` / `WBTYRE_BOTTOM` interpolated at hub Y=0
+      3. Realistic road/GT fallback (`0.065 m` inboard of wheel center)
+    """
+    wlf = wheel_positions.get("WHEEL_LF", (0.76, 0.32, 1.32))
+    wrf = wheel_positions.get("WHEEL_RF", (-0.76, 0.32, 1.32))
+
+    # 1. Detect exposed static front wishbone arms reaching inboard->outboard toward each front wheel
+    exact_skip = {
+        "HUB_LF", "HUB_RF", "HUB_LR", "HUB_RR",
+        "SUSP_LF", "SUSP_RF", "SUSP_LF_MESH", "SUSP_RF_MESH",
+    }
+    sub_skip = (
+        "COCKPIT", "DRIVER", "WHEEL_", "RIM_", "TYRE", "TIRE", "DISC_",
+        "COLLIDER", "BLUR", "STEER", "STICKER", "DECAL", "CABLE", "FILO",
+        "WING", "MIRROR", "FENDER", "CHASSIS", "NOSE", "FLOOR", "DIFFUSER",
+    )
+
+    side_arms: Dict[str, List[Tuple[float, float, float, float]]] = {"LF": [], "RF": []}
+    for m in kn5.meshes:
+        if not m.visible or not m.renderable or len(m.positions) < 6:
+            continue
+        toks = [t.upper() for t in m.node_path.split("/") if t]
+        if any(t in exact_skip for t in toks):
+            continue
+        if any(sk in t for t in toks for sk in sub_skip):
+            continue
+        if not np.all(np.isfinite(m.world_matrix)) or not np.all(np.isfinite(m.positions)):
+            continue
+        pts = m.positions @ m.world_matrix[:3, :3] + m.world_matrix[3, :3]
+        if not np.all(np.isfinite(pts)):
+            continue
+
+        for suf, wpos, sign in (("LF", wlf, 1.0), ("RF", wrf, -1.0)):
+            wx, wy, wz = float(wpos[0]), float(wpos[1]), float(wpos[2])
+            ax = abs(wx)
+            if ax < 0.45:
+                continue
+            mask = (pts[:, 0] * sign) > 0.05
+            if int(np.count_nonzero(mask)) < 6:
+                continue
+            ps = pts[mask]
+            x_abs = ps[:, 0] * sign
+            x_min = float(x_abs.min())
+            x_max = float(x_abs.max())
+            z_min, z_max = float(ps[:, 2].min()), float(ps[:, 2].max())
+            y_min, y_max = float(ps[:, 1].min()), float(ps[:, 1].max())
+            # Slender front suspension arm spanning chassis -> outer balljoint inboard of wheel
+            if (
+                x_min < 0.36
+                and (0.42 <= x_max <= ax - 0.04)
+                and (x_max - x_min) >= 0.22
+                and z_min >= wz - 0.68
+                and z_max <= wz + 0.32
+                and y_min >= wy - 0.30
+                and y_max <= wy + 0.36
+                and (z_max - z_min) < 0.85
+                and (y_max - y_min) < 0.45
+            ):
+                tip = ps[x_abs >= x_max - 0.025]
+                if len(tip) >= 2:
+                    tx = float((tip[:, 0] * sign).mean())
+                    ty = float(tip[:, 1].mean())
+                    tz = float(tip[:, 2].mean())
+                    side_arms[suf].append((x_max, tx, ty, tz))
+
+    detected: Dict[str, Tuple[float, float, float]] = {}
+    for suf, wpos, sign in (("LF", wlf, 1.0), ("RF", wrf, -1.0)):
+        arms = side_arms[suf]
+        if not arms:
+            continue
+        max_reach = max(a[0] for a in arms)
+        top_arms = [a for a in arms if a[0] >= max_reach - 0.035]
+        if not top_arms:
+            continue
+        hi = max(top_arms, key=lambda a: a[2])
+        lo = min(top_arms, key=lambda a: a[2])
+        if (hi[2] - lo[2]) >= 0.04:
+            # Midpoint of upper & lower wishbone outer balljoints minimizes max drift on both arms
+            kp_x_abs = 0.5 * (hi[1] + lo[1])
+            kp_z = 0.5 * (hi[3] + lo[3])
+        else:
+            kp_x_abs = float(np.mean([a[1] for a in top_arms]))
+            kp_z = float(np.mean([a[3] for a in top_arms]))
+
+        ax = abs(float(wpos[0]))
+        dx = ax - kp_x_abs
+        dz = kp_z - float(wpos[2])
+        if 0.04 <= dx <= 0.24:
+            dz = max(-0.10, min(0.08, dz))
+            detected[suf] = (sign * (ax - dx), float(wpos[1]), float(wpos[2]) + dz)
+
+    if "LF" in detected and "RF" not in detected:
+        lx, ly, lz = detected["LF"]
+        detected["RF"] = (-abs(lx), float(wrf[1]), lz - float(wlf[2]) + float(wrf[2]))
+    elif "RF" in detected and "LF" not in detected:
+        rx, ry, rz = detected["RF"]
+        detected["LF"] = (abs(rx), float(wlf[1]), rz - float(wrf[2]) + float(wlf[2]))
+
+    if "LF" in detected and "RF" in detected:
+        return {"HUB_LF": detected["LF"], "HUB_RF": detected["RF"]}
+
+    # 2. Fallback: AC1 suspensions.ini [FRONT] WBTYRE_TOP / WBTYRE_BOTTOM kingpin line at hub Y=0
+    kp_dx = 0.065
+    kp_dz = 0.0
+    if susp_ini and "FRONT" in susp_ini:
+        fr = susp_ini["FRONT"]
+        top_s = fr.get("WBTYRE_TOP") or fr.get("STRUT_TYRE")
+        bot_s = fr.get("WBTYRE_BOTTOM")
+        if top_s and bot_s:
+            tx, ty, tz = parse_vec3_str(top_s, (0.07, 0.12, -0.01))
+            bx, by, bz = parse_vec3_str(bot_s, (0.06, -0.10, 0.01))
+            if (ty - by) > 0.04:
+                t = max(0.0, min(1.0, (0.0 - by) / (ty - by)))
+                raw_dx = bx + t * (tx - bx)
+                raw_dz = bz + t * (tz - bz)
+            else:
+                raw_dx = 0.5 * (bx + tx)
+                raw_dz = 0.5 * (bz + tz)
+            if raw_dx > 0.01:
+                kp_dx = max(0.045, min(0.100, raw_dx))
+                kp_dz = max(-0.035, min(0.035, raw_dz))
+        elif bot_s:
+            bx, _, bz = parse_vec3_str(bot_s, (0.065, -0.10, 0.0))
+            if bx > 0.01:
+                kp_dx = max(0.045, min(0.100, bx))
+                kp_dz = max(-0.035, min(0.035, bz))
+
+    lf_sign = 1.0 if float(wlf[0]) >= 0.0 else -1.0
+    rf_sign = -1.0 if float(wrf[0]) <= 0.0 else 1.0
+    return {
+        "HUB_LF": (lf_sign * max(0.25, abs(float(wlf[0])) - kp_dx), float(wlf[1]), float(wlf[2]) + kp_dz),
+        "HUB_RF": (rf_sign * max(0.25, abs(float(wrf[0])) - kp_dx), float(wrf[1]), float(wrf[2]) + kp_dz),
+    }
+
+
 def convert_meshes(
     car_id: str,
     kn5_lods: List[Tuple[float, Ac1Kn5]],
@@ -973,6 +1122,7 @@ def convert_meshes(
     skip_mesh_paths: Optional[Set[str]] = None,
     blur_node_names: Optional[Set[str]] = None,
     popup_rig: Optional[PopupLightsRig] = None,
+    susp_ini: Optional[Dict[str, Dict[str, str]]] = None,
 ) -> ConvertedMeshes:
     """Convert AC1 KN5 LODs + collider into official AC EVO .mesh protobufs."""
     out = ConvertedMeshes()
@@ -1009,8 +1159,14 @@ def convert_meshes(
         out.steer_matrix = _translation_matrix(out.steer_pivot)
     out.steer_rim_center = out.steer_pivot
 
-    # Build standard AC EVO exterior skeleton (matching official 288 GTO / 296 GT3 / Giulia GTAm / RX-7 FD:
-    # HUB_* -> SUSP_* (steering caliper/knuckle), WHEEL_* (rim), TYRE_* (tyre), DISC_* (spinning rotor)!)
+    # Compute true inboard front kingpin pivots (HUB_LF / HUB_RF) matching official AC EVO cars
+    # (SF-25, 296 GT3, Giulia GTAm, RX-7 FD): HUB_LF/RF sits at the inboard steering axis while
+    # SUSP_*/WHEEL_*/TYRE_*/DISC_* are children at local = (wheel_pos - kingpin_pos)!
+    front_kingpins = compute_front_kingpin_positions(lod0_kn5, out.wheel_positions, susp_ini=susp_ini)
+    out.kingpin_positions = dict(front_kingpins)
+
+    # Build standard AC EVO exterior skeleton:
+    # HUB_* -> SUSP_* (steering caliper/knuckle/brake duct), WHEEL_* (rim), TYRE_* (tyre), DISC_* (spinning rotor)!
     ident = np.eye(4, dtype=np.float32)
     ext_bones: List[Tuple[str, str, np.ndarray]] = [
         ("CAR_BODY", "", ident),
@@ -1019,11 +1175,14 @@ def convert_meshes(
     ]
     for suffix in ("LF", "RF", "LR", "RR"):
         wpos = out.wheel_positions[f"WHEEL_{suffix}"]
-        ext_bones.append((f"HUB_{suffix}", "CAR_BODY", _translation_matrix(wpos)))
-        ext_bones.append((f"SUSP_{suffix}", f"HUB_{suffix}", ident))
-        ext_bones.append((f"WHEEL_{suffix}", f"HUB_{suffix}", ident))
-        ext_bones.append((f"TYRE_{suffix}", f"HUB_{suffix}", ident))
-        ext_bones.append((f"DISC_{suffix}", f"HUB_{suffix}", ident))
+        hpos = front_kingpins.get(f"HUB_{suffix}", wpos)
+        child_off = (wpos[0] - hpos[0], wpos[1] - hpos[1], wpos[2] - hpos[2])
+        child_mat = _translation_matrix(child_off) if (abs(child_off[0]) > 1e-5 or abs(child_off[1]) > 1e-5 or abs(child_off[2]) > 1e-5) else ident
+        ext_bones.append((f"HUB_{suffix}", "CAR_BODY", _translation_matrix(hpos)))
+        ext_bones.append((f"SUSP_{suffix}", f"HUB_{suffix}", child_mat))
+        ext_bones.append((f"WHEEL_{suffix}", f"HUB_{suffix}", child_mat))
+        ext_bones.append((f"TYRE_{suffix}", f"HUB_{suffix}", child_mat))
+        ext_bones.append((f"DISC_{suffix}", f"HUB_{suffix}", child_mat))
     if popup_rig and popup_rig.bones:
         existing_ext_names = {b[0].upper() for b in ext_bones}
         for bname, bpar, bmat in popup_rig.bones:
@@ -1283,10 +1442,10 @@ def convert_meshes(
                         near_suf = _nearest_wheel_corner(pos, out.wheel_positions, max_dist=0.52)
                         bone = f"{b_prefix}_{near_suf}" if near_suf else "CAR_BODY"
                 elif bone.startswith("SUSP_") and mat_cat != "caliper":
-                    # Guard against inboard wishbone/suspension arms stretching toward chassis centerline (|x| < 0.30):
-                    # keep chassis-spanning arms on static HUB_* so they don't rotate around kingpin when steering!
-                    if float(np.min(np.abs(pos[:, 0]))) < 0.30 and float(pos[:, 0].max() - pos[:, 0].min()) > 0.28:
-                        bone = bone.replace("SUSP_", "HUB_")
+                    # Guard against inboard wishbone/tie-rod/cable arms stretching toward chassis centerline (|x| < 0.35):
+                    # keep chassis-spanning arms anchored on CAR_BODY so they NEVER detach or swing when HUB_* steers!
+                    if float(np.min(np.abs(pos[:, 0]))) < 0.35 and float(pos[:, 0].max() - pos[:, 0].min()) > 0.25:
+                        bone = "CAR_BODY"
 
                 if bone.startswith("DISC_") and eb_name != "EXT_DISC" and mat_cat == "disc":
                     eb_name = "EXT_DISC"
@@ -1367,7 +1526,8 @@ def convert_meshes(
                 p92 = float(np.percentile(radial_d, 92))
                 out.steer_radius_m = max(0.098, min(0.185, p92 - 0.015))
 
-    # Recenter each wheel's (Y, Z) cylindrical spin axis to exact (0, 0) across all LODs and compensate HUB_* bone!
+    # Recenter each wheel's (Y, Z) cylindrical spin axis to exact (0, 0) across all LODs and shift HUB_* by (0, cy, cz)
+    # so the inboard kingpin -> wheel local offset is preserved!
     for wname, wlods in (
         ("WHEEL_LF", rim_lf_lods),
         ("WHEEL_RF", rim_rf_lods),
@@ -1380,9 +1540,13 @@ def convert_meshes(
             nwpos = (ox, oy + cy, oz + cz)
             out.wheel_positions[wname] = nwpos
             hub_name = wname.replace("WHEEL_", "HUB_")
-            for idx_b, (bname, bpar, _) in enumerate(ext_bones):
+            if hub_name in out.kingpin_positions:
+                kx, ky, kz = out.kingpin_positions[hub_name]
+                out.kingpin_positions[hub_name] = (kx, ky + cy, kz + cz)
+            for idx_b, (bname, bpar, bmat) in enumerate(ext_bones):
                 if bname == hub_name:
-                    ext_bones[idx_b] = (bname, bpar, _translation_matrix(nwpos))
+                    nhpos = (float(bmat[3, 0]), float(bmat[3, 1]) + cy, float(bmat[3, 2]) + cz)
+                    ext_bones[idx_b] = (bname, bpar, _translation_matrix(nhpos))
                     break
 
     # Serialize exterior.mesh

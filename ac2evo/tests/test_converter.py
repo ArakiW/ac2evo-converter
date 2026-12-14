@@ -1303,6 +1303,76 @@ class TestAc2EvoCore(unittest.TestCase):
                     bc7_count += 1
         self.assertGreater(bc7_count, 0)
 
+    def test_v0151_f1_kingpin_steering_axis(self):
+        """Verify true inboard 3D front kingpin steering axis (HUB_LF/RF vs WHEEL_LF/RF) in converter & Showroom."""
+        import math
+        import numpy as np
+        from ac2evo.ac1_reader import load_ac1_car
+        from ac2evo.material_converter import convert_materials_and_textures
+        from ac2evo.mesh_converter import convert_meshes
+        from ac2evo.qt_showroom import _mat4_wheel
+        from ac2evo.showroom import _compute_world_bone_matrices, build_ac1_car_showroom
+
+        # 1. Pure 2-level kingpin kinematics math check: kingpin point MUST remain fixed under steer!
+        pivot = (0.832, 0.392, 1.863)
+        steer_pivot = (0.650, 0.392, 1.808)
+        for deg in (-28.0, 0.0, +28.0):
+            m = _mat4_wheel(pivot, math.radians(deg), 0.0, steer_pivot=steer_pivot)
+            # Local coords of the kingpin point relative to pivot
+            kp_local = np.array([steer_pivot[0] - pivot[0], steer_pivot[1] - pivot[1], steer_pivot[2] - pivot[2], 1.0], dtype=np.float32)
+            kp_world = m @ kp_local
+            self.assertAlmostEqual(float(kp_world[0]), steer_pivot[0], places=4)
+            self.assertAlmostEqual(float(kp_world[1]), steer_pivot[1], places=4)
+            self.assertAlmostEqual(float(kp_world[2]), steer_pivot[2], places=4)
+        # Rest pose (steer=0, spin=0) leaves wheel center unchanged at pivot
+        m0 = _mat4_wheel(pivot, 0.0, 0.0, steer_pivot=steer_pivot)
+        w0 = m0 @ np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+        self.assertAlmostEqual(float(w0[0]), pivot[0], places=4)
+        self.assertAlmostEqual(float(w0[2]), pivot[2], places=4)
+
+        env = detect_environment()
+        if not (env.ac1_cars_dir and (env.sdk_editor_exe or env.evo_game_exe)):
+            self.skipTest("AC1 & AC EVO installations required")
+        get_message_class("MeshData", env.sdk_editor_exe or env.evo_game_exe)
+        MeshData = get_message_class("MeshData")
+
+        # 2. Open-wheel F1 (acfl_f1_2024_astonmartin): wishbone balljoint kingpin ~18cm inboard & ~5.5cm behind WHEEL_LF
+        p_am = env.ac1_cars_dir / "acfl_f1_2024_astonmartin"
+        if p_am.is_dir():
+            car = load_ac1_car(p_am, max_lods=1)
+            try:
+                kn5 = car.kn5_lods[0][1]
+                ms = convert_materials_and_textures(
+                    "test_am_kp", kn5.materials, {k: v.data for k, v in kn5.textures.items()}, car.skin_textures, max_tex_dim=128
+                )
+                cm = convert_meshes("test_am_kp", car.kn5_lods, None, ms, susp_ini=car.get_ini("suspensions.ini"))
+                md = MeshData()
+                md.ParseFromString(cm.files["content\\cars\\test_am_kp\\meshes\\test_am_kp_exterior.mesh"])
+                wm = _compute_world_bone_matrices(md.lods[0])
+                hlf = wm["HUB_LF"][3, :3]
+                wlf = wm["WHEEL_LF"][3, :3]
+                slf = wm["SUSP_LF"][3, :3]
+                dx_in = float(abs(wlf[0]) - abs(hlf[0]))
+                dz = float(hlf[2] - wlf[2])
+                self.assertGreater(dx_in, 0.14, f"F1 HUB_LF must sit inboard at wishbone balljoint, got dx={dx_in:.3f}m")
+                self.assertLess(dx_in, 0.22)
+                self.assertLess(dz, -0.02, f"F1 HUB_LF must sit behind wheel center at wishbone tip, got dz={dz:.3f}m")
+                # World position of WHEEL_LF & SUSP_LF still matches rest wheel center!
+                self.assertAlmostEqual(float(wlf[0]), float(slf[0]), places=4)
+                self.assertAlmostEqual(float(wlf[2]), float(slf[2]), places=4)
+            finally:
+                car.cleanup()
+
+            sc_ac1 = build_ac1_car_showroom("acfl_f1_2024_astonmartin", env)
+            by_part = {m["part"]: m for m in sc_ac1.manifest["meshes"]}
+            self.assertIn("caliper_lf", by_part)
+            self.assertIn("wheel_lf", by_part)
+            for pk in ("wheel_lf", "caliper_lf"):
+                piv = by_part[pk]["pivot"]
+                sp = by_part[pk].get("steer_pivot")
+                self.assertIsNotNone(sp, f"Missing steer_pivot on {pk}")
+                self.assertGreater(abs(piv[0]) - abs(sp[0]), 0.14)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

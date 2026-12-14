@@ -89,6 +89,8 @@ class StudioState:
         self.showroom_cache = ShowroomCache(max_scenes=4)
         self.initial_sources: List[str] = [str(p) for p in (initial_sources or []) if Path(p).exists()]
         self.last_heartbeat = time.monotonic()
+        self.has_client_connected = False
+        self.bye_at: Optional[float] = None
 
     def get_showroom_scene(self, source: str, item_id: str, force: bool = False) -> ShowroomScene:
         src = "ac1" if source == "ac1" else "evo"
@@ -278,6 +280,8 @@ def _make_handler(state: StudioState, static_dir: Path):
 
         def do_GET(self) -> None:
             state.last_heartbeat = time.monotonic()
+            state.has_client_connected = True
+            state.bye_at = None
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
@@ -504,6 +508,17 @@ def _make_handler(state: StudioState, static_dir: Path):
             state.last_heartbeat = time.monotonic()
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            if path == "/api/ping":
+                state.has_client_connected = True
+                state.bye_at = None
+                self._send_json({"ok": True})
+                return
+            if path == "/api/bye":
+                state.bye_at = time.monotonic()
+                self._send_json({"ok": True})
+                return
+            state.has_client_connected = True
+            state.bye_at = None
             try:
                 body = self._read_json_body()
 
@@ -812,36 +827,84 @@ def launch_studio(
             return 0
 
     browser_exe = _find_app_browser()
-    profile_dir = Path(tempfile.gettempdir()) / "ac2evo_studio_app_profile"
+    tmp_root = Path(tempfile.gettempdir())
+    # Prune stale per-run profile directories from previous runs (best-effort)
+    for stale in tmp_root.glob("ac2evo_studio_run_*"):
+        try:
+            if stale.is_dir() and (time.time() - stale.stat().st_mtime) > 3600:
+                shutil.rmtree(stale, ignore_errors=True)
+        except Exception:
+            pass
+
+    profile_dir = tmp_root / f"ac2evo_studio_run_{os.getpid()}_{actual_port}"
     profile_dir.mkdir(parents=True, exist_ok=True)
+    launched_at = time.monotonic()
 
     if browser_exe is not None:
         proc = subprocess.Popen(
             [
                 str(browser_exe),
                 f"--app={url}",
+                "--new-window",
                 "--window-size=1420,890",
                 f"--user-data-dir={profile_dir}",
                 "--no-first-run",
                 "--no-default-browser-check",
-                "--disable-features=msEdgeSidebarV2",
+                "--disable-background-mode",
+                "--disable-features=msEdgeSidebarV2,msEdgeStartupBoost",
             ]
         )
         try:
-            proc.wait()
+            # Never tear down the local HTTP server solely because the Edge stub PID exited early
+            # (Edge can hand off to a worker process); require either window closure + heartbeat timeout
+            # or an explicit /api/bye beacon without a reload.
+            while True:
+                time.sleep(0.4)
+                now = time.monotonic()
+                proc_alive = proc.poll() is None
+
+                if state.bye_at is not None:
+                    # Wait 2.5s after pagehide in case the user hit F5 / Refresh
+                    if (now - state.bye_at) >= 2.5 and state.last_heartbeat <= state.bye_at:
+                        break
+                    continue
+
+                if proc_alive:
+                    continue
+
+                # Browser stub exited: keep server alive while client is still heartbeating,
+                # or during a 20s startup grace period for slow cold launches.
+                if not state.has_client_connected:
+                    if (now - launched_at) >= 20.0:
+                        break
+                else:
+                    if (now - state.last_heartbeat) >= 10.0:
+                        break
         except KeyboardInterrupt:
-            proc.terminate()
+            try:
+                proc.terminate()
+            except Exception:
+                pass
         finally:
             server.shutdown()
+            shutil.rmtree(profile_dir, ignore_errors=True)
         return 0
 
     # Fallback: open in default browser and keep alive while tab pings
     webbrowser.open(url)
     try:
-        while time.monotonic() - state.last_heartbeat < 1800:
-            time.sleep(2.0)
+        while True:
+            time.sleep(1.0)
+            now = time.monotonic()
+            if state.bye_at is not None and (now - state.bye_at) >= 2.5 and state.last_heartbeat <= state.bye_at:
+                break
+            if state.has_client_connected and (now - state.last_heartbeat) >= 30.0:
+                break
+            if not state.has_client_connected and (now - launched_at) >= 60.0:
+                break
     except KeyboardInterrupt:
         pass
     finally:
         server.shutdown()
+        shutil.rmtree(profile_dir, ignore_errors=True)
     return 0

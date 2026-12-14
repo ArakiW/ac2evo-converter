@@ -1568,5 +1568,13 @@
     if (state.view === "tracks" && state.lastTrackSpline) drawTrackMapCanvas(state.lastTrackSpline);
   });
 
+  // Keep backend alive across Edge multi-process handoffs & cleanly notify on window close
+  setInterval(() => {
+    fetch("/api/ping", { method: "POST", keepalive: true }).catch(() => {});
+  }, 2500);
+  window.addEventListener("pagehide", () => {
+    try { navigator.sendBeacon("/api/bye", "{}"); } catch (_) {}
+  });
+
   boot();
 })();

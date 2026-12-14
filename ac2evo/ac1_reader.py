@@ -143,7 +143,7 @@ class _BinReader:
         return self.raw(n, what).decode("utf-8", errors="replace")
 
 
-def parse_kn5_file(kn5_path: Path | str) -> Ac1Kn5:
+def parse_kn5_file(kn5_path: Path | str, is_track: bool = False) -> Ac1Kn5:
     """Parse an unencrypted AC1 sc6969 KN5 (v5/v6) file cleanly."""
     path = Path(kn5_path)
     buf = path.read_bytes()
@@ -293,8 +293,9 @@ def parse_kn5_file(kn5_path: Path | str) -> Ac1Kn5:
                 _tail = r.raw(12, "skinned_tail")
                 renderable = True
 
-            # Detect CSP mesh encryption (all-NaN or wildly corrupted positions)
-            if vcount > 10 and (not np.all(np.isfinite(positions)) or np.max(np.abs(positions)) > 10000.0):
+            # Detect CSP mesh encryption (all-NaN or wildly corrupted positions; tracks can have distant horizon/sky planes)
+            coord_limit = 500000.0 if is_track else 10000.0
+            if vcount > 10 and (not np.all(np.isfinite(positions)) or np.max(np.abs(positions)) > coord_limit):
                 raise EncryptedModError(
                     f"{path.name}: mesh {nname!r} has non-finite or corrupted vertex coordinates (likely CSP-encrypted mod)."
                 )

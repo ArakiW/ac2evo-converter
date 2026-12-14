@@ -8,9 +8,10 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-VERSION = "0.11.0"
+VERSION = "0.12.0"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ICO_PATH = REPO_ROOT / "ac2evo" / "assets" / "ac2evo.ico"
+STUDIO_UI_DIR = REPO_ROOT / "ac2evo" / "studio_ui"
 ENTRY_SCRIPT = REPO_ROOT / "scripts" / "ac2evo_entry.py"
 RELEASE_ROOT = REPO_ROOT / "release"
 APP_NAME = "AC2EVO_Converter"
@@ -58,22 +59,18 @@ README_CN = f"""================================================================
 - 注意：使用 CSP 第三方加密锁定的 KN5 模组会自动识别并跳过。
 
 【已支持特性（v{VERSION}）】
-- 适配 AC EVO 0.10.0 官方 Protobuf 协议，全量索引 351 款官方轮胎（含 F1/GT3 光头胎）与 81 套官方声浪
-- 轮胎旋转轴 3D 对齐与重影消除：自动消除 AC1 轮毂静态倾角旋转轴歪斜、外圈轮缘 YZ 质心归零并同步补偿轮毂骨骼、读取 blurred_objects.ini 彻底消除高速残影与金属覆盖轮胎重影
-- 完整车灯系统模块：解析 AC1 lights.ini，生成官方 VehicleLight 材质、FunctionMask1/2 通道贴图、CarLightingSystemData 多级灯光逻辑（日行/近光/远光/刹车/倒车/雾灯雨灯/转向灯/Pit限速闪烁）与 3D 物理光源发射器
-- AC1 原生声浪自动移植：通过 AC EVO 原生 fmod.dll 解码 AC1 车辆 sfx/*.bank 引擎声浪采样，按转速精准重采样并编译为符合 AC EVO 2.03 规范的原生 .bank（绑定官方未使用事件槽，无原声浪时自动回退至 81 套官方声浪）
-- 3D 轮毂贴合自动判定 + 轮毂偏距归零 + EXT_TYRE 防闪退
-- 方向盘真实转向柱倾角 + 车手双手 201 帧解析 IK 抓握与转向动画
-- 机械指针仪表绑定（含油压/油温）+ 提取 Alpha 通道 OpacityMap 修复表盘遮挡 + lights.ini 指针/刻度自发光
-- 座舱数字屏幕 Coherent UI 实时遥测显示（修复 data-page 隐藏与双屏拆分，自动清理共面覆层，自适应宽屏/方屏布局）
-- 玻璃反射（EXT_WINDOWS / INT_WINDOWS）与车内/左/右三后视镜材质映射
-- 混动 KERS/ERS（含前桥电机与档位门控）+ 倒档修复 + 全赛道自由漫游 DRS 物理转换
-- 1024×1024 选车缩略图等比无压扁展厅渐变合成
+- 全新原创 ac2evo Studio 桌面工坊（Pit-Wall 遥测工程台风格，支持全窗口拖放 .kspkg / .json / AC1 车辆与赛道 .zip）
+- AC1 → AC EVO 赛道转换器：支持多布局 AC1 赛道、空间网格分块、surfaces.ini 路面物理碰撞体、发车格/维修区/计时门、fast_lane.ai & pit_lane.ai 样条、SVG 赛道图及非破坏性注册表打包
+- 动力与底盘工坊：直接读取已安装车辆 .kspkg，实时双曲线马力机（马力/扭矩/原厂虚线对比），支持动力倍率、红线、涡轮增压、驱动形式、主减速比、车重、刹车、弹簧、倾角、空力、351 套官方轮胎与 81 套官方声浪更换，支持独立变体克隆与一键还原原厂备份
+- 涂装与 PBR 材质实验室：实时光学球体预览，支持调校车漆色调、粗糙度、金属度、清漆层，并可拖入 PNG/JPG/DDS 直接替换车身涂装与缩略图
+- Mod 车库管理：一键启用/停用、查看原生声浪/车灯/数显标签、恢复备份、删除、启动游戏或官方 SDK
+- 适配 AC EVO 0.10.0 官方 Protobuf 协议：轮毂旋转轴 3D 对齐与零重影、完整 VehicleLight 车灯模块、AC1 原生 FMOD 2.03 引擎声浪自动移植、机械仪表指针与座舱 Coherent UI 数显修复
 
 【命令行高级模式（可选）】
   AC2EVO_Converter.exe doctor
   AC2EVO_Converter.exe convert "E:\\...\\cars\\ferrari_f40"
-  AC2EVO_Converter.exe convert "E:\\...\\cars\\ferrari_f40" --audio-mode official
+  AC2EVO_Converter.exe convert-track "E:\\...\\tracks\\magione"
+  AC2EVO_Converter.exe --legacy-tk   (切换回旧版 Tkinter 界面)
 """
 
 
@@ -105,6 +102,7 @@ def main() -> int:
             "--specpath", str(spec_dir),
             "--paths", str(REPO_ROOT),
             "--add-data", f"{ICO_PATH};ac2evo\\assets",
+            "--add-data", f"{STUDIO_UI_DIR};ac2evo\\studio_ui",
             "--collect-submodules", "ac2evo",
             "--collect-submodules", "google.protobuf",
         ]

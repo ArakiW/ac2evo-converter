@@ -9,6 +9,7 @@ from typing import List, Optional
 from .ac1_reader import EncryptedModError
 from .car_assembler import ConvertOptions, convert_ac1_car_to_evo
 from .sdk_bridge import AceEnvironment, OfficialAssetCatalog, detect_environment, launch_sdk_editor
+from .track_converter import TrackConvertOptions, convert_ac1_track_to_evo, list_ac1_tracks
 
 
 def _resolve_car_source(arg: str, env: AceEnvironment) -> Path:
@@ -130,6 +131,53 @@ def cmd_convert(args: argparse.Namespace) -> int:
     return 1 if failures else 0
 
 
+def cmd_list_tracks(args: argparse.Namespace) -> int:
+    env = detect_environment()
+    tracks = list_ac1_tracks(env.ac1_dir)
+    flt = (args.filter or "").lower()
+    if flt:
+        tracks = [t for t in tracks if flt in t.track_id.lower() or flt in t.display_name.lower()]
+    for t in tracks:
+        print(f"  {t.track_id:34s}  {t.display_name:30s}  {t.length_m:5d}m  layouts={len(t.layouts)}")
+    print(f"\nTotal: {len(tracks)} track(s)")
+    return 0
+
+
+def cmd_convert_track(args: argparse.Namespace) -> int:
+    env = detect_environment()
+    failures = 0
+    for idx, raw_src in enumerate(args.sources, 1):
+        print(f"\n=== [{idx}/{len(args.sources)}] Converting AC1 track {raw_src} ===")
+        try:
+            p = Path(raw_src)
+            if not p.exists() and env.ac1_dir:
+                cand = env.ac1_dir / "content" / "tracks" / raw_src
+                if cand.is_dir():
+                    p = cand
+            if not p.exists():
+                raise FileNotFoundError(f"AC1 track not found: {raw_src!r}")
+            opts = TrackConvertOptions(
+                layout_id=args.layout,
+                max_texture_size=args.max_tex,
+                spatial_cell_m=args.cell_size,
+                install_to_mods=(args.output is None),
+                output_dir=Path(args.output) if args.output else None,
+                export_sdk_workspace=args.workspace,
+                update_track_registry=not args.no_registry,
+            )
+            res = convert_ac1_track_to_evo(p, options=opts, env=env, progress_cb=lambda pct, msg: print(f"  [{pct:3d}%] {msg}"))
+            print(f"  SUCCESS : {res.display_name} ({res.country}, {res.length_m}m)")
+            print(f"  Package : {res.kspkg_path} ({res.kspkg_size_mb} MB, {res.total_files_packed} entries)")
+            print(f"  Geometry: {res.total_tris:,} tris | {res.mesh_chunks} chunks ({res.collider_chunks} colliders) | {res.materials_count} mats | {res.textures_count} tex")
+            print(f"  Spawns  : {res.grid_slots} grid | {res.pitboxes} pitboxes | {res.spline_points} AI spline pts")
+            if res.registry_kspkg_path:
+                print(f"  Registry: {res.registry_kspkg_path}")
+        except Exception as exc:
+            failures += 1
+            print(f"  FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
+    return 1 if failures else 0
+
+
 def cmd_open_sdk(args: argparse.Namespace) -> int:
     env = detect_environment()
     if launch_sdk_editor(env):
@@ -146,9 +194,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="command")
 
+    # studio (default Pit-Wall Telemetry desktop workbench)
+    ps = sub.add_parser("studio", help="Launch ac2evo Studio desktop workbench (Cars, Tracks, Library, Dyno, Livery)")
+    ps.add_argument("sources", nargs="*", help="Optional AC1 car/track folder(s) or .zip archive(s)")
+    ps.add_argument("--port", type=int, default=0, help="Local port (0 = ephemeral)")
+    ps.add_argument("--no-window", action="store_true", help="Serve HTTP only without opening Edge app window")
+
     # gui
-    pg = sub.add_parser("gui", help="Launch the one-click desktop GUI")
+    pg = sub.add_parser("gui", help="Launch ac2evo Studio (or classic Tkinter GUI with --legacy-tk)")
     pg.add_argument("sources", nargs="*", help="Optional AC1 car folder(s) or .zip archive(s) to pre-select")
+    pg.add_argument("--legacy-tk", action="store_true", help="Use legacy Tkinter desktop window")
+
+    # convert-track
+    pt = sub.add_parser("convert-track", help="Convert one or more AC1 track folders/.zips into AC EVO .kspkg")
+    pt.add_argument("sources", nargs="+", help="AC1 track folder path, .zip archive, or Steam AC1 track name")
+    pt.add_argument("--layout", default=None, help="Specific AC1 layout ID for multi-layout tracks")
+    pt.add_argument("--max-tex", type=int, choices=(512, 1024, 2048), default=1024, help="Max texture dimension")
+    pt.add_argument("--cell-size", type=float, default=250.0, help="Spatial mesh chunk size in meters")
+    pt.add_argument("--output", default=None, help="Custom output folder (defaults to Saved Games\\ACE\\mods)")
+    pt.add_argument("--workspace", action="store_true", help="Export unpacked SDK Editor track workspace")
+    pt.add_argument("--no-registry", action="store_true", help="Skip updating ac2evo_tracks_registry.kspkg")
+
+    # list-tracks
+    plt = sub.add_parser("list-tracks", help="List installed AC1 tracks")
+    plt.add_argument("--filter", default="", help="Substring filter")
 
     # convert
     pc = sub.add_parser("convert", help="Convert one or more AC1 car folders/.zips and install into AC EVO")
@@ -182,16 +251,26 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command is None or args.command == "gui":
-        from .gui import launch_gui
-
+    if args.command is None or args.command in ("studio", "gui"):
         init_paths = [Path(s) for s in getattr(args, "sources", []) or [] if Path(s).exists()]
-        launch_gui(initial_sources=init_paths or None)
-        return 0
+        if getattr(args, "legacy_tk", False):
+            from .gui import launch_gui
+            launch_gui(initial_sources=init_paths or None)
+            return 0
+        from .studio_server import launch_studio
+        return launch_studio(
+            initial_sources=init_paths or None,
+            port=int(getattr(args, "port", 0) or 0),
+            open_window=not bool(getattr(args, "no_window", False)),
+        )
     if args.command == "convert":
         return cmd_convert(args)
+    if args.command == "convert-track":
+        return cmd_convert_track(args)
     if args.command == "list-ac1":
         return cmd_list_ac1(args)
+    if args.command == "list-tracks":
+        return cmd_list_tracks(args)
     if args.command == "list-mods":
         return cmd_list_mods(args)
     if args.command == "doctor":

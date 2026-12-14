@@ -956,6 +956,193 @@ class TestAc2EvoCore(unittest.TestCase):
                             rt.studio_dll.FMOD_Studio_EventInstance_Release(inst)
                         rt.studio_dll.FMOD_Studio_Bank_Unload(bk)
 
+    def test_ac1_track_conversion_and_registry(self):
+        """Verify AC1 track -> AC EVO .kspkg conversion (colliders, surfaces, AI spline, trackmaps, non-destructive registry)."""
+        from ac2evo.track_converter import TrackConvertOptions, convert_ac1_track_to_evo
+
+        env = detect_environment()
+        if not (env.ac1_dir and env.evo_content_kspkg and (env.sdk_editor_exe or env.evo_game_exe)):
+            self.skipTest("AC1 tracks & AC EVO installations required")
+        tracks_dir = env.ac1_dir / "content" / "tracks"
+        src = tracks_dir / "magione"
+        if not src.is_dir():
+            self.skipTest("AC1 stock magione track not found")
+
+        get_message_class("TrackData", env.sdk_editor_exe or env.evo_game_exe)
+        TrackData = get_message_class("TrackData")
+        SceneData = get_message_class("SceneData")
+        AISplineData = get_message_class("AISplineData")
+        TableData = get_message_class("TableData")
+        TrackContentData = get_message_class("TrackContentData")
+
+        with tempfile.TemporaryDirectory() as td:
+            res = convert_ac1_track_to_evo(
+                src,
+                options=TrackConvertOptions(
+                    output_dir=Path(td),
+                    max_texture_size=512,
+                    update_track_registry=True,
+                ),
+                env=env,
+            )
+            self.assertTrue(res.kspkg_path.is_file())
+            self.assertTrue(res.meta_json_path.is_file())
+            self.assertGreater(res.mesh_chunks, 10)
+            self.assertGreater(res.collider_chunks, 0)
+            self.assertGreater(res.total_tris, 50000)
+            self.assertGreaterEqual(res.materials_count, 20)
+            self.assertGreaterEqual(res.textures_count, 40)
+            self.assertGreater(res.spline_points, 500)
+
+            kr = KsPkgReader(res.kspkg_path)
+            troot = f"content\\tracks\\{res.track_id}"
+            td_msg = TrackData()
+            td_msg.ParseFromString(kr.read_bytes(f"{troot}\\{res.track_id}.track"))
+            self.assertTrue(td_msg.dynamicTrack.enabled)
+            self.assertGreater(td_msg.dynamicTrack.track_extension_m, 1000.0)
+
+            sc = SceneData()
+            sc.ParseFromString(kr.read_bytes(f"{troot}\\{res.track_id}.scene"))
+            has_surf = any(len(a.actor.surfaces.SurfaceDefinitionData) > 0 for a in sc.scene_actors)
+            colliders = [a for a in sc.scene_actors if a.actor.static_mesh.surface_id]
+            self.assertTrue(has_surf, "Track scene missing SurfaceDefinitionData actor")
+            self.assertGreater(len(colliders), 0, "Track scene missing collidable StaticMesh actors")
+
+            ai_path = f"{troot}\\layouts\\layout_main.ideal_line.aisplinedata"
+            self.assertTrue(kr.has(ai_path), "Missing converted AISplineData")
+            ai_msg = AISplineData()
+            ai_msg.ParseFromString(kr.read_bytes(ai_path))
+            self.assertGreater(len(ai_msg.spline_data.points), 500)
+            self.assertEqual(len(ai_msg.payloads), len(ai_msg.spline_data.points))
+
+            self.assertTrue(kr.has(f"uiresources\\images\\trackmaps\\{res.track_id}-main.svg"))
+            self.assertTrue(kr.has(f"uiresources\\images\\trackmaps\\{res.track_id}-main.texture"))
+
+            # Non-destructive registry overlay merges official tracks + converted track
+            self.assertIsNotNone(res.registry_kspkg_path)
+            self.assertTrue(res.registry_kspkg_path.is_file())
+            kr_reg = KsPkgReader(res.registry_kspkg_path)
+            for tbl_p in ("system\\tracks.table", "system\\track_containers.table", "system\\track_layouts.table"):
+                self.assertTrue(kr_reg.has(tbl_p), f"Registry missing {tbl_p}")
+            tb = TableData()
+            tb.ParseFromString(kr_reg.read_bytes("system\\tracks.table"))
+            self.assertGreater(len(tb.preset.lines), 10)
+            folders = [ln.track_content.folder_path for ln in tb.preset.lines if ln.HasField("track_content")]
+            self.assertIn(troot, folders)
+
+    def test_workshop_tuning_material_and_variant_clone(self):
+        """Verify ac2evo Studio Workshop engine: scan, thumbnail decode, dyno tuning, PBR edit, variant clone, toggle, backup restore."""
+        import dataclasses
+        from ac2evo.workshop import (
+            apply_car_tuning,
+            apply_material_and_livery_edit,
+            clone_car_variant,
+            extract_mod_thumbnail_png,
+            inspect_car_workshop,
+            restore_mod_backup,
+            scan_installed_mods,
+            toggle_mod_enabled,
+        )
+
+        env = detect_environment()
+        if not (env.ac1_cars_dir and (env.sdk_editor_exe or env.evo_game_exe)):
+            self.skipTest("AC1 & AC EVO installations required")
+        src = env.ac1_cars_dir / "ks_pagani_huayra_bc"
+        if not src.is_dir():
+            self.skipTest("ks_pagani_huayra_bc not found")
+
+        get_message_class("CarData", env.sdk_editor_exe or env.evo_game_exe)
+        catalog = OfficialAssetCatalog(env)
+
+        with tempfile.TemporaryDirectory() as td:
+            test_env = dataclasses.replace(env, mods_dir=Path(td))
+            res = convert_ac1_car_to_evo(
+                src,
+                options=ConvertOptions(
+                    install_to_mods=True,
+                    output_dir=Path(td),
+                    max_texture_size=512,
+                    max_lods=1,
+                    audio_mode="native",
+                ),
+                env=test_env,
+                catalog=catalog,
+            )
+            cid = res.car_id
+
+            # 1. Scan & thumbnail decode
+            mods = scan_installed_mods(test_env)
+            self.assertEqual(len(mods), 1)
+            self.assertEqual(mods[0]["id"], cid)
+            self.assertIn("NATIVE SFX", mods[0]["badges"])
+            self.assertIn("LIGHTS", mods[0]["badges"])
+
+            png = extract_mod_thumbnail_png(cid, env=test_env)
+            self.assertIsNotNone(png)
+            self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+
+            # 2. Inspect baseline physics & materials
+            base = inspect_car_workshop(cid, env=test_env)
+            base_hp = base["physics"]["peak_hp"]
+            base_mass = base["physics"]["total_mass_kg"]
+            self.assertGreater(base_hp, 400.0)
+            self.assertGreater(len(base["dyno"]), 5)
+            self.assertGreater(len(base["materials"]), 10)
+            self.assertTrue(base["audio"]["is_native"])
+
+            # 3. Apply tuning + verify stock backup created
+            tuned = apply_car_tuning(
+                cid,
+                {
+                    "power_mult": 1.2,
+                    "redline_rpm": 8600,
+                    "total_mass_kg": 1150.0,
+                    "brake_front_bias": 62.5,
+                },
+                env=test_env,
+                catalog=catalog,
+            )
+            self.assertTrue(tuned["has_backup"])
+            self.assertGreater(tuned["physics"]["peak_hp"], base_hp * 1.15)
+            self.assertEqual(tuned["physics"]["redline_rpm"], 8600)
+            self.assertAlmostEqual(tuned["physics"]["total_mass_kg"], 1150.0, places=1)
+
+            # 4. Edit PBR material roughness/metalness/tint
+            target_mat = tuned["materials"][0]["path"]
+            edited = apply_material_and_livery_edit(
+                cid,
+                target_mat,
+                color_rgba=[0.18, 0.52, 0.85, 1.0],
+                roughness=0.14,
+                metalness=0.82,
+                clearcoat=0.95,
+                env=test_env,
+            )
+            mat_after = next(m for m in edited["materials"] if m["path"] == target_mat)
+            self.assertAlmostEqual(mat_after["roughness"], 0.14, places=2)
+            self.assertAlmostEqual(mat_after["metalness"], 0.82, places=2)
+
+            # 5. Lossless variant cloning
+            clone_id = f"{cid}_evo_spec"
+            cl_res = clone_car_variant(cid, clone_id, "Pagani Huayra BC Evo Spec", env=test_env)
+            self.assertEqual(cl_res["new_id"], clone_id)
+            cl_info = inspect_car_workshop(clone_id, env=test_env)
+            self.assertEqual(cl_info["display_name"], "Pagani Huayra BC Evo Spec")
+            self.assertAlmostEqual(cl_info["physics"]["peak_hp"], tuned["physics"]["peak_hp"], places=1)
+            self.assertEqual(len(cl_info["materials"]), len(tuned["materials"]))
+            self.assertIn(clone_id, cl_info["audio"]["bank"])
+
+            # 6. Enable/disable toggle & backup restore
+            toggle_mod_enabled(cid, False, env=test_env)
+            self.assertTrue((Path(td) / f"{cid}.kspkg.disabled").is_file())
+            toggle_mod_enabled(cid, True, env=test_env)
+            self.assertTrue((Path(td) / f"{cid}.kspkg").is_file())
+
+            self.assertTrue(restore_mod_backup(cid, env=test_env))
+            restored = inspect_car_workshop(cid, env=test_env)
+            self.assertAlmostEqual(restored["physics"]["peak_hp"], base_hp, places=1)
+            self.assertAlmostEqual(restored["physics"]["total_mass_kg"], base_mass, places=1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

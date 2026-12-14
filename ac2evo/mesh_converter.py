@@ -277,14 +277,186 @@ def _split_mesh_by_x(
     return _compact(left_tris), _compact(right_tris)
 
 
+def _split_connected_components(
+    pos: np.ndarray,
+    nrm: np.ndarray,
+    uv: np.ndarray,
+    tan4: np.ndarray,
+    idx: np.ndarray,
+) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Split a mesh into vertex-connected triangle components (separates multi-screen meshes like Pagani SUB14)."""
+    n = len(pos)
+    tris = idx.reshape(-1, 3)
+    if len(tris) <= 2 or n < 3:
+        return [(pos, nrm, uv, tan4, idx)]
+
+    parent = list(range(n))
+
+    def find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for t in tris:
+        a, b, c = int(t[0]), int(t[1]), int(t[2])
+        ra, rb, rc = find(a), find(b), find(c)
+        if rb != ra:
+            parent[rb] = ra
+        if rc != ra:
+            parent[rc] = ra
+
+    comp_tris: Dict[int, List[int]] = {}
+    for ti, t in enumerate(tris):
+        comp_tris.setdefault(find(int(t[0])), []).append(ti)
+
+    if len(comp_tris) <= 1:
+        return [(pos, nrm, uv, tan4, idx)]
+
+    # Merge spatially adjacent vertex islands (gap <= 5 cm) so unwelded sub-quads of the same
+    # screen (e.g. ACFL F1 g_LCD) stay together while distant physical screens (e.g. Pagani
+    # cluster LCD vs center console screen, >20 cm apart) are cleanly separated!
+    raw_groups = list(comp_tris.values())
+    bboxes = []
+    for tri_indices in raw_groups:
+        vi = np.unique(tris[tri_indices].reshape(-1))
+        sub = pos[vi]
+        bboxes.append((sub.min(axis=0), sub.max(axis=0)))
+
+    m = len(raw_groups)
+    gpar = list(range(m))
+
+    def gfind(a: int) -> int:
+        while gpar[a] != a:
+            gpar[a] = gpar[gpar[a]]
+            a = gpar[a]
+        return a
+
+    for i in range(m):
+        min_i, max_i = bboxes[i]
+        for j in range(i + 1, m):
+            min_j, max_j = bboxes[j]
+            gap = np.maximum(0.0, np.maximum(min_i - max_j, min_j - max_i))
+            if float(np.linalg.norm(gap)) <= 0.05:
+                ri, rj = gfind(i), gfind(j)
+                if ri != rj:
+                    gpar[rj] = ri
+
+    merged: Dict[int, List[int]] = {}
+    for i, tri_indices in enumerate(raw_groups):
+        merged.setdefault(gfind(i), []).extend(tri_indices)
+
+    if len(merged) <= 1:
+        return [(pos, nrm, uv, tan4, idx)]
+
+    parts: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    for tri_indices in merged.values():
+        sub_t = tris[tri_indices]
+        uniq, inv = np.unique(sub_t.reshape(-1), return_inverse=True)
+        parts.append((pos[uniq], nrm[uniq], uv[uniq], tan4[uniq], inv.astype(np.uint32)))
+    return parts
+
+
 def _ancestor_tokens(node_path: str) -> List[str]:
     return [seg.upper() for seg in node_path.split("/") if seg]
+
+
+def _make_wheel_align_inv(wheel_mat: np.ndarray) -> np.ndarray:
+    """Build a right-multiplying 4x4 inverse matrix that:
+    1) Centers the wheel at its KN5 node pivot (-wpos), AND
+    2) Removes any baked-in AC1 KN5 camber/toe tilt on the wheel node's X spin axis
+       using a minimal-angle SO(3) rotation onto world +X (1, 0, 0).
+
+    Fixes eccentric wheel wobble ("轮胎旋转轴对不齐") on cars whose KN5 WHEEL_* nodes
+    carry static camber/toe rotations (e.g. F1 RB20 3.8 deg, WRC Fiesta 2.6 deg, Pagani 1.0 deg)
+    without mirroring left/right or altering spin roll.
+    """
+    m = _orthonormalize_matrix(wheel_mat)
+    wpos = m[3, :3].astype(np.float64)
+    x_ax = m[0, :3].astype(np.float64)
+    xn = float(np.linalg.norm(x_ax))
+    if xn > 1e-6:
+        x_ax = x_ax / xn
+    else:
+        x_ax = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    if x_ax[0] < 0.0:
+        x_ax = -x_ax
+
+    r_align_t = np.eye(3, dtype=np.float64)
+    # Apply minimal-angle tilt correction whenever node X axis is within ~31 deg of world +X
+    if x_ax[0] >= 0.85:
+        target = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        axis = np.cross(x_ax, target)
+        s = float(np.linalg.norm(axis))
+        c = float(np.dot(x_ax, target))
+        if s > 1e-6:
+            ax = axis / s
+            k_mat = np.array(
+                [
+                    [0.0, -ax[2], ax[1]],
+                    [ax[2], 0.0, -ax[0]],
+                    [-ax[1], ax[0], 0.0],
+                ],
+                dtype=np.float64,
+            )
+            r_align = np.eye(3, dtype=np.float64) + s * k_mat + (1.0 - c) * (k_mat @ k_mat)
+            # Row-vector convention: p_new = (p - wpos) @ r_align.T
+            r_align_t = r_align.T
+
+    out_m = np.eye(4, dtype=np.float32)
+    out_m[:3, :3] = r_align_t.astype(np.float32)
+    out_m[3, :3] = (-wpos @ r_align_t).astype(np.float32)
+    return out_m
+
+
+def _recenter_wheel_lods_yz(
+    wheel_lods: List[Tuple[float, _LodAccumulator]],
+) -> Tuple[float, float]:
+    """Recenter wheel rim/tyre vertices so their outer cylindrical spin axis passes through (Y=0, Z=0).
+
+    Uses outer-rim vertices (r >= 65% of max radius) from LOD0 so asymmetric spokes or valve stems
+    never skew the geometric spin axis. Applies the exact same (-cy, -cz) offset across all LODs.
+    Returns (cy, cz) applied (in meters).
+    """
+    if not wheel_lods:
+        return (0.0, 0.0)
+    lod0_acc = wheel_lods[0][1]
+    pts_list: List[np.ndarray] = []
+    for chunks in lod0_acc.groups.values():
+        for pos, *_ in chunks:
+            if len(pos) > 0:
+                pts_list.append(pos)
+    if not pts_list:
+        return (0.0, 0.0)
+    all_pts = np.concatenate(pts_list, axis=0)
+    if len(all_pts) < 3:
+        return (0.0, 0.0)
+
+    r = np.sqrt(all_pts[:, 1] ** 2 + all_pts[:, 2] ** 2)
+    r_max = float(r.max())
+    outer = all_pts[r >= r_max * 0.65] if r_max > 0.05 else all_pts
+    if len(outer) < 12:
+        outer = all_pts
+    cy = 0.5 * float(outer[:, 1].min() + outer[:, 1].max())
+    cz = 0.5 * float(outer[:, 2].min() + outer[:, 2].max())
+    if math.hypot(cy, cz) < 1e-4 or math.hypot(cy, cz) > 0.15:
+        return (0.0, 0.0)
+
+    shift = np.array([0.0, cy, cz], dtype=np.float32)
+    for _, acc in wheel_lods:
+        for key, chunks in acc.groups.items():
+            acc.groups[key] = [
+                (pos - shift, nrm, uv, tan4, idx, bidx)
+                for (pos, nrm, uv, tan4, idx, bidx) in chunks
+            ]
+    return (cy, cz)
 
 
 def _classify_node_part(
     mesh: Ac1Mesh,
     mat_category: str,
     matched_needle_bones: Optional[Dict[str, str]] = None,
+    blur_node_names: Optional[Set[str]] = None,
 ) -> Tuple[str, str]:
     """Return (target_mesh_group, bone_name) for an AC1 mesh node.
 
@@ -295,7 +467,9 @@ def _classify_node_part(
     # Always skip driver/crew/blur/hidden/collider helpers (NOTE: ARROW_* analog needles are preserved!)
     if not mesh.visible or not mesh.renderable or len(mesh.indices) < 3 or len(mesh.positions) < 3:
         return ("skip", "")
-    for bad in ("DRIVER:", "AC_CREW", "CREW_", "COCKPIT_LR", "RIM_BLUR", "TYRE_BLUR", "TIRE_BLUR", "BLUR_LF", "BLUR_RF", "BLUR_LR", "BLUR_RR", "BLURRED", "COLLIDER"):
+    if blur_node_names and any(t in blur_node_names for t in tokens):
+        return ("skip", "")
+    for bad in ("DRIVER:", "AC_CREW", "CREW_", "COCKPIT_LR", "RIM_BLUR", "TYRE_BLUR", "TIRE_BLUR", "WHEEL_BLUR", "BLUR_LF", "BLUR_RF", "BLUR_LR", "BLUR_RR", "BLURRED", "COLLIDER"):
         if any(bad in t for t in tokens):
             return ("skip", "")
 
@@ -494,9 +668,13 @@ def _build_blur_rim_mesh(
     static_lods: List[Tuple[float, _LodAccumulator]],
     fallback_mat_path: str,
 ) -> bytes:
-    """Build companion AC EVO blur-rim mesh with BOTH required batches:
-    - EXT_RIM_BLUR_STATIC (solid wheel geometry that stays visible at speed)
-    - EXT_RIM_BLUR (required by CarRenderer to avoid NULL cache dereference)
+    """Build companion AC EVO blur-rim mesh with BOTH required cache batches (EXT_RIM_BLUR_STATIC & EXT_RIM_BLUR).
+
+    CRITICAL: Static rim materials converted from AC1 use UberVehicleMaterial (non-velocity-fading),
+    so copying static rim/tyre triangles into EXT_RIM_BLUR_STATIC caused BOTH rim_fl and rim_fl_blur
+    to draw 100% opaque simultaneously (double-wheel ghosting / "重影" & chrome-shaded tyre overlay).
+    Emitting zero-area degenerate triangles satisfies AC EVO 0.10.0 CarRenderer's non-NULL batch cache
+    requirement while letting rim_lf..rr.mesh spin cleanly at all speeds with zero ghosting!
     """
     blur_lods: List[Tuple[float, _LodAccumulator]] = []
     deg_pos = np.zeros((3, 3), dtype=np.float32)
@@ -510,11 +688,11 @@ def _build_blur_rim_mesh(
             continue
         b_acc = _LodAccumulator(bones=[])
         primary_mat = fallback_mat_path
-        for (bname, mat_path), chunks in src_acc.groups.items():
+        for (bname, mat_path) in src_acc.groups.keys():
             if bname == "EXT_RIM":
                 primary_mat = mat_path
-            for pos, nrm, uv, tan4, idx, _ in chunks:
-                b_acc.add("EXT_RIM_BLUR_STATIC", mat_path if bname == "EXT_RIM" else primary_mat, pos, nrm, uv, tan4, idx)
+                break
+        b_acc.add("EXT_RIM_BLUR_STATIC", primary_mat, deg_pos, deg_nrm, deg_uv, deg_tan, deg_idx)
         b_acc.add("EXT_RIM_BLUR", primary_mat, deg_pos, deg_nrm, deg_uv, deg_tan, deg_idx)
         blur_lods.append((lod_in, b_acc))
 
@@ -605,8 +783,9 @@ def _is_ac1_tyre_submesh(km: Ac1Mesh, mat_cat: str) -> bool:
 def inspect_ac1_wheel_dimensions(
     kn5: Ac1Kn5,
     mat_set: ConvertedMaterialSet,
+    blur_node_names: Optional[Set[str]] = None,
 ) -> Dict[str, Optional[float]]:
-    """Measure AC1 LOD0 front & rear 3D rim vs tyre dimensions (centered at each WHEEL_* hub).
+    """Measure AC1 LOD0 front & rear 3D rim vs tyre dimensions (aligned & centered at each WHEEL_* hub).
 
     Used before mesh finalization so 'auto' tyre mode only swaps in an official EVO tyre .mesh
     when the EVO tyre cleanly wraps the AC1 rim in both width (including lateral offset) and diameter.
@@ -617,19 +796,22 @@ def inspect_ac1_wheel_dimensions(
         "WHEEL_LR": (0.76, 0.32, -1.32),
         "WHEEL_RR": (-0.76, 0.32, -1.32),
     }
-    wpos: Dict[str, Tuple[float, float, float]] = {}
+    invs: Dict[str, np.ndarray] = {}
     for wname, fb in default_wheels.items():
-        p = _find_node_world_pos(kn5, (wname, wname.replace("WHEEL_", "HUB_")))
-        wpos[wname] = p if p is not None else fb
+        wm = _find_node_world_matrix(kn5, (wname, wname.replace("WHEEL_", "HUB_")))
+        if wm is not None:
+            invs[wname] = _make_wheel_align_inv(wm)
+        else:
+            invs[wname] = _translation_matrix(tuple(-c for c in fb))
 
-    invs = {k: _translation_matrix(tuple(-c for c in v)) for k, v in wpos.items()}
+    blur_up = {b.upper() for b in (blur_node_names or set())}
     accum: Dict[str, List[np.ndarray]] = {
         "front_rim": [], "front_tyre": [],
         "rear_rim": [], "rear_tyre": [],
     }
     for km in kn5.meshes:
         m_info = mat_set.mat_map.get(km.material_id, ("DEFAULT", mat_set.primary_skin_mat_path, "generic"))
-        grp, _ = _classify_node_part(km, m_info[2], None)
+        grp, _ = _classify_node_part(km, m_info[2], None, blur_up)
         if grp not in ("rim_lf", "rim_lr"):
             continue
         wkey = "WHEEL_LF" if grp == "rim_lf" else "WHEEL_LR"
@@ -681,6 +863,7 @@ def convert_meshes(
     analog_needle_nodes: Optional[Set[str]] = None,
     display_mesh_paths: Optional[Set[str]] = None,
     skip_mesh_paths: Optional[Set[str]] = None,
+    blur_node_names: Optional[Set[str]] = None,
 ) -> ConvertedMeshes:
     """Convert AC1 KN5 LODs + collider into official AC EVO .mesh protobufs."""
     out = ConvertedMeshes()
@@ -689,17 +872,24 @@ def convert_meshes(
     needle_wanted = {n.upper() for n in (analog_needle_nodes or set())}
     disp_paths = set(display_mesh_paths or set())
     skip_paths = set(skip_mesh_paths or set())
+    blur_up = {b.upper() for b in (blur_node_names or set())}
 
-    # 1. Discover wheel centers & full steering wheel column matrix from LOD0 node tree
+    # 1. Discover wheel centers & full node matrices (for tilt-free spin axis alignment!)
     default_wheels = {
         "WHEEL_LF": (0.76, 0.32, 1.32),
         "WHEEL_RF": (-0.76, 0.32, 1.32),
         "WHEEL_LR": (0.76, 0.32, -1.32),
         "WHEEL_RR": (-0.76, 0.32, -1.32),
     }
+    wheel_align_invs: Dict[str, np.ndarray] = {}
     for wname, fallback in default_wheels.items():
-        pos = _find_node_world_pos(lod0_kn5, (wname, wname.replace("WHEEL_", "HUB_")))
-        out.wheel_positions[wname] = pos if pos is not None else fallback
+        wm = _find_node_world_matrix(lod0_kn5, (wname, wname.replace("WHEEL_", "HUB_")))
+        if wm is not None:
+            out.wheel_positions[wname] = (float(wm[3, 0]), float(wm[3, 1]), float(wm[3, 2]))
+            wheel_align_invs[wname] = _make_wheel_align_inv(wm)
+        else:
+            out.wheel_positions[wname] = fallback
+            wheel_align_invs[wname] = _translation_matrix(tuple(-c for c in fallback))
 
     steer_mat = _find_node_world_matrix(lod0_kn5, ("STEER_HR", "STEERING_WHEEL", "STEER_BASE", "STEER_LR"))
     if steer_mat is not None:
@@ -773,7 +963,7 @@ def convert_meshes(
     rim_lf_has_tyre = False
     for km in lod0_kn5.meshes:
         m_info = mat_set.mat_map.get(km.material_id, ("DEFAULT", mat_set.primary_skin_mat_path, "generic"))
-        grp, _ = _classify_node_part(km, m_info[2], out.matched_needle_bones)
+        grp, _ = _classify_node_part(km, m_info[2], out.matched_needle_bones, blur_up)
         if grp == "rim_lf":
             if m_info[2] == "tyre" or any(k in km.name.lower() for k in ("tyre", "tire", "tread", "sidewall")):
                 rim_lf_has_tyre = True
@@ -795,11 +985,11 @@ def convert_meshes(
             strip_ac1_tyres = False
             out.use_evo_tyre_mesh = False
 
-    # Build inverse transforms to center front & rear rims around (0, 0, 0)
-    rim_lf_inv = _translation_matrix(tuple(-c for c in out.wheel_positions["WHEEL_LF"]))
-    rim_rf_inv = _translation_matrix(tuple(-c for c in out.wheel_positions["WHEEL_RF"]))
-    rim_lr_inv = _translation_matrix(tuple(-c for c in out.wheel_positions["WHEEL_LR"]))
-    rim_rr_inv = _translation_matrix(tuple(-c for c in out.wheel_positions["WHEEL_RR"]))
+    # Use full tilt-corrected inverse transforms so every wheel's true spin axis aligns with local +X!
+    rim_lf_inv = wheel_align_invs["WHEEL_LF"]
+    rim_rf_inv = wheel_align_invs["WHEEL_RF"]
+    rim_lr_inv = wheel_align_invs["WHEEL_LR"]
+    rim_rr_inv = wheel_align_invs["WHEEL_RR"]
 
     ext_lods: List[Tuple[float, _LodAccumulator]] = []
     int_lods: List[Tuple[float, _LodAccumulator]] = []
@@ -837,24 +1027,43 @@ def convert_meshes(
                 m_info = ("EXT_SKIN", mat_set.primary_skin_mat_path, "generic")
 
             batch_name, mat_path, mat_cat = m_info
-            grp, bone = _classify_node_part(km, mat_cat, out.matched_needle_bones)
+            grp, bone = _classify_node_part(km, mat_cat, out.matched_needle_bones, blur_up)
             if grp == "skip":
                 continue
 
-            # Route primary digital cockpit display mesh onto dedicated INT_DISPLAY batch with normalized [0..1] UVs
+            # Route primary digital cockpit display mesh onto dedicated INT_DISPLAY batch with normalized [0..1] UVs.
+            # If the mesh packs multiple disconnected screens (e.g. Pagani cluster LCD + center console screen),
+            # only turn the component closest to the steering wheel into live INT_DISPLAY and keep the rest stock!
             if (
                 lod_idx == 0
                 and km.node_path in disp_paths
                 and mat_set.primary_display_mat_path
             ):
-                pos, nrm, _, tan4, idx = _transform_mesh_to_space(km, None)
+                pos, nrm, uv, tan4, idx = _transform_mesh_to_space(km, None)
                 if len(pos) >= 3 and len(idx) >= 3:
-                    disp_uv = _project_screen_uvs(pos, nrm)
                     disp_bone = "STEER_BASE" if bone == "STEER_BASE" else "COCKPIT_HR"
-                    int_acc.add("INT_DISPLAY", mat_set.primary_display_mat_path, pos, nrm, disp_uv, tan4, idx, bone_name=disp_bone)
-                    out.has_display_mesh = True
-                    if disp_bone == "STEER_BASE":
-                        steer_verts_lod0.append(pos)
+                    comps = _split_connected_components(pos, nrm, uv, tan4, idx)
+                    best_ci = 0
+                    if len(comps) > 1:
+                        sx = float(out.steer_pivot[0])
+                        best_d = 1e9
+                        for ci, (cp, *_rest) in enumerate(comps):
+                            span = cp.max(axis=0) - cp.min(axis=0)
+                            if float(span[0]) < 0.03 or float(max(span[1], span[2])) < 0.02:
+                                continue
+                            d = abs(float(cp[:, 0].mean()) - sx)
+                            if d < best_d:
+                                best_d = d
+                                best_ci = ci
+                    for ci, (cp, cn, cuv, ctan, cidx) in enumerate(comps):
+                        if ci == best_ci:
+                            disp_uv = _project_screen_uvs(cp, cn)
+                            int_acc.add("INT_DISPLAY", mat_set.primary_display_mat_path, cp, cn, disp_uv, ctan, cidx, bone_name=disp_bone)
+                            out.has_display_mesh = True
+                            if disp_bone == "STEER_BASE":
+                                steer_verts_lod0.append(cp)
+                        else:
+                            int_acc.add(batch_name, mat_path, cp, cn, cuv, ctan, cidx, bone_name=disp_bone)
                 continue
 
             # Route rear-view mirror surfaces by spatial X onto MIRROR_0 (center interior), MIRROR_1 (left +X), MIRROR_2 (right -X)
@@ -913,12 +1122,24 @@ def convert_meshes(
                     rrr_acc.add(batch_name, mat_path, pos, nrm, uv, tan4, idx)
             elif grp == "interior":
                 pos, nrm, uv, tan4, idx = _transform_mesh_to_space(km, None)
-                int_acc.add(batch_name, mat_path, pos, nrm, uv, tan4, idx, bone_name=bone)
+                ib_name, im_path = batch_name, mat_path
+                if mat_set.lit_mesh_mat_map:
+                    for tok in reversed(_ancestor_tokens(km.node_path)):
+                        if tok in mat_set.lit_mesh_mat_map:
+                            ib_name, im_path = mat_set.lit_mesh_mat_map[tok]
+                            break
+                int_acc.add(ib_name, im_path, pos, nrm, uv, tan4, idx, bone_name=bone)
                 if lod_idx == 0 and bone == "STEER_BASE" and len(pos) > 0:
                     steer_verts_lod0.append(pos)
             else:
                 pos, nrm, uv, tan4, idx = _transform_mesh_to_space(km, None)
-                ext_acc.add(batch_name, mat_path, pos, nrm, uv, tan4, idx, bone_name=bone)
+                eb_name, em_path = batch_name, mat_path
+                if mat_set.ext_light_mesh_mat_map:
+                    for tok in reversed(_ancestor_tokens(km.node_path)):
+                        if tok in mat_set.ext_light_mesh_mat_map:
+                            eb_name, em_path = mat_set.ext_light_mesh_mat_map[tok]
+                            break
+                ext_acc.add(eb_name, em_path, pos, nrm, uv, tan4, idx, bone_name=bone)
 
         if not ext_acc.is_empty:
             _ensure_exterior_disc_batch(
@@ -994,6 +1215,24 @@ def convert_meshes(
             else:
                 p92 = float(np.percentile(radial_d, 92))
                 out.steer_radius_m = max(0.098, min(0.185, p92 - 0.015))
+
+    # Recenter each wheel's (Y, Z) cylindrical spin axis to exact (0, 0) across all LODs and compensate HUB_* bone!
+    for wname, wlods in (
+        ("WHEEL_LF", rim_lf_lods),
+        ("WHEEL_RF", rim_rf_lods),
+        ("WHEEL_LR", rim_lr_lods),
+        ("WHEEL_RR", rim_rr_lods),
+    ):
+        cy, cz = _recenter_wheel_lods_yz(wlods)
+        if cy != 0.0 or cz != 0.0:
+            ox, oy, oz = out.wheel_positions[wname]
+            nwpos = (ox, oy + cy, oz + cz)
+            out.wheel_positions[wname] = nwpos
+            hub_name = wname.replace("WHEEL_", "HUB_")
+            for idx_b, (bname, bpar, _) in enumerate(ext_bones):
+                if bname == hub_name:
+                    ext_bones[idx_b] = (bname, bpar, _translation_matrix(nwpos))
+                    break
 
     # Serialize exterior.mesh
     if not ext_lods:

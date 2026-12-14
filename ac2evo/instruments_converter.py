@@ -105,13 +105,34 @@ def discover_analog_needles(car: Ac1CarPackage) -> Dict[str, AnalogNeedleSpec]:
     specs: Dict[str, AnalogNeedleSpec] = {}
     for sec_name, sec in ini.items():
         sec_up = sec_name.upper().strip()
-        # Handle numbered variants like RPM_INDICATOR_1, TURBO_INDICATOR_0
+        # Handle numbered variants like RPM_INDICATOR_1, TURBO_INDICATOR_0, and PLACE_HOLDER_0/1
         base_sec = sec_up
+        is_placeholder = False
         if base_sec not in _ANALOG_SECTION_MAP:
             for prefix in _ANALOG_SECTION_MAP:
                 if sec_up.startswith(prefix):
                     base_sec = prefix
                     break
+        if base_sec not in _ANALOG_SECTION_MAP and sec_up.startswith("PLACE_HOLDER"):
+            obj_up = (sec.get("OBJECT_NAME") or "").strip().upper()
+            if "OIL_PRES" in obj_up or "OILPRESS" in obj_up or obj_up == "ARROW_OIL":
+                base_sec = "OIL_PRESSURE"
+                is_placeholder = True
+            elif "OIL_TEMP" in obj_up or "OILTEMP" in obj_up:
+                base_sec = "OIL_TEMP"
+                is_placeholder = True
+            elif "WATER" in obj_up or "COOLANT" in obj_up or "TEMP" in obj_up:
+                base_sec = "WATER_TEMP"
+                is_placeholder = True
+            elif "FUEL" in obj_up:
+                base_sec = "FUEL_INDICATOR"
+                is_placeholder = True
+            elif "TURBO" in obj_up or "BOOST" in obj_up:
+                base_sec = "TURBO_INDICATOR"
+                is_placeholder = True
+            elif "VOLT" in obj_up or "BATT" in obj_up:
+                base_sec = "BATTERY_VOLTAGE"
+                is_placeholder = True
         if base_sec not in _ANALOG_SECTION_MAP:
             continue
 
@@ -123,6 +144,18 @@ def discover_analog_needles(car: Ac1CarPackage) -> Dict[str, AnalogNeedleSpec]:
         min_val = parse_float_str(sec.get("MIN_VALUE"), 0.0)
         lut_raw = (sec.get("LUT") or "").strip()
         lut_pts = parse_ac1_inline_or_file_lut(car, lut_raw) if lut_raw else []
+
+        # AC1 [PLACE_HOLDER_*] sections park needles at `ZERO` deg during running state (no AC1 channel).
+        # Map them onto AC EVO's real live oil pressure / oil temp channels sweeping cleanly through `ZERO`!
+        if is_placeholder and not lut_pts and abs(zero) > 1.0:
+            if evo_field == "oil_pressure_bar":
+                lut_pts = [(0.0, 0.0), (4.0, zero), (7.0, max(-320.0, min(320.0, zero * 1.45)))]
+            elif evo_field == "oil_temperature_c":
+                lut_pts = [(50.0, 0.0), (100.0, zero), (150.0, max(-320.0, min(320.0, zero * 1.45)))]
+            elif evo_field == "water_temperature_c":
+                lut_pts = [(40.0, 0.0), (90.0, zero), (130.0, max(-320.0, min(320.0, zero * 1.40)))]
+            elif evo_field == "battery_voltage":
+                lut_pts = [(8.0, 0.0), (13.5, zero), (16.0, max(-320.0, min(320.0, zero * 1.25)))]
 
         # Also check AC1 convention files like analog_speed_curve.lut / analog_turbo_curve.lut
         if not lut_pts and abs(step) < 1e-7:
@@ -148,6 +181,77 @@ def discover_analog_needles(car: Ac1CarPackage) -> Dict[str, AnalogNeedleSpec]:
         )
 
     return specs
+
+
+def discover_interior_light_overrides(
+    car: Ac1CarPackage,
+    kn5: Ac1Kn5,
+) -> Dict[str, Tuple[float, float, float]]:
+    """Parse AC1 `data/lights.ini` `[LIGHT_*]` entries that illuminate cockpit gauges, needles & switches.
+
+    In AC1, backlit needles (e.g. `g_Arrow_RPM`, `g_Arrow_Speed`) and illuminated gauge faces
+    (e.g. `g_Dispay_Light`) often have `ksEmissive=(0,0,0)` in KN5 and are lit per-mesh by
+    `lights.ini`. Returns `{NODE_NAME_UPPER: (r, g, b)}` strictly for meshes located inside the
+    cockpit/interior (never exterior headlights/taillights/DRLs).
+    """
+    li = car.get_ini("lights.ini")
+    if not li:
+        return {}
+
+    # Build lookup of all interior/cockpit/steering/arrow mesh node names in KN5
+    interior_node_names: Set[str] = set()
+    for km in kn5.meshes:
+        tokens = [t.upper() for t in km.node_path.split("/") if t]
+        if any(bad in t for t in tokens for bad in ("COCKPIT_LR", "DRIVER:", "COLLIDER")):
+            continue
+        is_int_path = any(
+            t in ("COCKPIT_HR", "INT_BASE", "INTERIOR", "STEER_HR", "STEER_BASE", "STEERING_WHEEL")
+            or t.startswith(("COCKPIT_HR", "STEER_HR", "ARROW_", "INT_"))
+            for t in tokens
+        )
+        if is_int_path:
+            for t in tokens[-2:]:
+                interior_node_names.add(t)
+
+    exterior_reject = (
+        "HEADLIGHT", "TAILLIGHT", "TAIL_LIGHT", "BRAKE", "BUMPER", "DRL", "BLINKER",
+        "TURN", "FOG", "REVERSE", "PLATE", "FENDER", "FRONT_LIGHT", "REAR_LIGHT",
+        "GEO_LIGHT", "LIGHT_POSITION", "LIGHT_LOW", "LIGHT_HIGH", "EXT_", "REAR_",
+    )
+    interior_accept = (
+        "ARROW", "NEEDLE", "DASH", "GAUGE", "DIAL", "DISPAY", "DISPLAY", "IND_LIGHT",
+        "COCKPIT", "INT_", "TACHO", "SPEED", "RPM", "CLUSTER", "INSTRUMENT",
+        "BACKLIGHT", "PANEL", "SWITCH", "BUTTON", "CONSOLE", "METER", "BOOST",
+    )
+
+    overrides: Dict[str, Tuple[float, float, float]] = {}
+    for sec_name, sec in li.items():
+        sec_up = sec_name.upper().strip()
+        if not sec_up.startswith("LIGHT_"):
+            continue
+        target_name = (sec.get("NAME") or "").strip()
+        if not target_name:
+            continue
+        t_up = target_name.upper()
+        if any(bad in t_up for bad in exterior_reject):
+            continue
+        in_cockpit = (t_up in interior_node_names) or any(ok in t_up for ok in interior_accept)
+        if not in_cockpit:
+            continue
+        col_raw = (sec.get("COLOR") or "").strip()
+        if not col_raw:
+            continue
+        parts = [p.strip() for p in col_raw.split(",")]
+        if len(parts) < 3:
+            continue
+        try:
+            r, g, b = float(parts[0]), float(parts[1]), float(parts[2])
+        except ValueError:
+            continue
+        if max(r, g, b) > 0.05:
+            overrides[t_up] = (max(0.0, r), max(0.0, g), max(0.0, b))
+
+    return overrides
 
 
 def build_analogic_system(
@@ -214,10 +318,9 @@ def build_analogic_system(
         inst = inst_list.add()
         inst.bone_name = bone_name
         inst.axis_origin = 2  # CarAnalogicSystemData_Axis_Z
-        inst.stop_at_min = True
-        inst.stop_at_max = True
-        inst.upward_filter = 12.0
-        inst.downward_filter = 12.0
+        # Match official Kunos cars (120/120 gauges leave stop_at_min/stop_at_max=False)
+        inst.upward_filter = 10.0
+        inst.downward_filter = 10.0
         for tv, deg in pts:
             lv = inst.values.add()
             lv.target_value = float(tv)
@@ -238,6 +341,99 @@ def _mesh_world_bbox(km: Ac1Mesh) -> Optional[Tuple[np.ndarray, np.ndarray, np.n
     return bmin, bmax, pos.mean(axis=0)
 
 
+def _driver_component_bbox(
+    km: Ac1Mesh,
+    steer_x: float,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Return world bbox of the connected sub-component closest to `steer_x` (handles multi-screen meshes like Pagani SUB14)."""
+    if len(km.positions) < 3 or len(km.indices) < 3 or not np.all(np.isfinite(km.world_matrix)):
+        return None
+    pos = km.positions @ km.world_matrix[:3, :3] + km.world_matrix[3, :3]
+    if not np.all(np.isfinite(pos)):
+        return None
+    n = len(pos)
+    tris = km.indices.reshape(-1, 3)
+    if len(tris) <= 2:
+        return pos.min(axis=0), pos.max(axis=0), pos.mean(axis=0)
+
+    parent = list(range(n))
+
+    def find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for t in tris:
+        a, b, c = int(t[0]), int(t[1]), int(t[2])
+        if 0 <= a < n and 0 <= b < n and 0 <= c < n:
+            ra, rb, rc = find(a), find(b), find(c)
+            if rb != ra:
+                parent[rb] = ra
+            if rc != ra:
+                parent[rc] = ra
+
+    comps: Dict[int, List[int]] = {}
+    for i in range(n):
+        comps.setdefault(find(i), []).append(i)
+    if len(comps) <= 1:
+        return pos.min(axis=0), pos.max(axis=0), pos.mean(axis=0)
+
+    # Only treat disconnected vertex islands as separate physical screens when there is a real
+    # spatial gap (> 5 cm) between them (e.g. Pagani cluster LCD vs center console screen).
+    # Unwelded sub-quads of the same screen (e.g. ACFL F1 g_LCD) must stay grouped together!
+    comp_boxes = []
+    for vlist in comps.values():
+        if len(vlist) < 3:
+            continue
+        sub = pos[vlist]
+        comp_boxes.append((sub.min(axis=0), sub.max(axis=0), sub.mean(axis=0)))
+    if len(comp_boxes) <= 1:
+        return pos.min(axis=0), pos.max(axis=0), pos.mean(axis=0)
+
+    # Cluster nearby boxes (gap <= 5 cm) using union-find
+    m = len(comp_boxes)
+    cpar = list(range(m))
+
+    def cfind(a: int) -> int:
+        while cpar[a] != a:
+            cpar[a] = cpar[cpar[a]]
+            a = cpar[a]
+        return a
+
+    gap_thr = 0.05
+    for i in range(m):
+        min_i, max_i, _ = comp_boxes[i]
+        for j in range(i + 1, m):
+            min_j, max_j, _ = comp_boxes[j]
+            gap = np.maximum(0.0, np.maximum(min_i - max_j, min_j - max_i))
+            if float(np.linalg.norm(gap)) <= gap_thr:
+                ri, rj = cfind(i), cfind(j)
+                if ri != rj:
+                    cpar[rj] = ri
+
+    clusters: Dict[int, List[Tuple[np.ndarray, np.ndarray]]] = {}
+    for i, (bmin_i, bmax_i, _) in enumerate(comp_boxes):
+        clusters.setdefault(cfind(i), []).append((bmin_i, bmax_i))
+    if len(clusters) <= 1:
+        return pos.min(axis=0), pos.max(axis=0), pos.mean(axis=0)
+
+    best_bb = None
+    best_dist = 1e9
+    for boxes in clusters.values():
+        bmin = np.min([b[0] for b in boxes], axis=0)
+        bmax = np.max([b[1] for b in boxes], axis=0)
+        ctr = 0.5 * (bmin + bmax)
+        span = bmax - bmin
+        if span[0] < 0.03 or max(span[1], span[2]) < 0.02:
+            continue
+        dx = abs(float(ctr[0]) - steer_x)
+        if dx < best_dist:
+            best_dist = dx
+            best_bb = (bmin, bmax, ctr)
+    return best_bb or (pos.min(axis=0), pos.max(axis=0), pos.mean(axis=0))
+
+
 def discover_display_meshes(
     car: Ac1CarPackage,
     kn5: Ac1Kn5,
@@ -245,9 +441,9 @@ def discover_display_meshes(
 ) -> DisplayDiscoveryResult:
     """Locate the primary cockpit digital display screen mesh (if car has digital instruments).
 
-    Also marks tiny AC1 4-vertex floating text-overlay quads (`DISPLAY_TRANSPARENTE`,
-    `LCD_LF`, `TXLAPTIME`, `CHAR_*`, `ENER_*`, etc.) for skipping so they don't occlude
-    the live Coherent HTML cockpit screen.
+    Also marks tiny AC1 floating text/LED/background overlay quads (`DISPLAY_TRANSPARENTE`,
+    `LCD_LF`, `TXLAPTIME`, `SPEEDBKG`, `DRS_ON_*`, `AVANCE`, `LED_KERS_*`, etc.) for skipping
+    so they don't occlude or Z-fight with the live Coherent HTML cockpit screen.
     """
     res = DisplayDiscoveryResult()
     di = car.get_ini("digital_instruments.ini")
@@ -263,11 +459,12 @@ def discover_display_meshes(
                 di_parents.add(par)
 
     sx = float(steer_pivot[0]) if steer_pivot is not None else 0.0
-    candidates: List[Tuple[float, str, float]] = []
+    candidates: List[Tuple[float, str, float, np.ndarray, np.ndarray]] = []
 
     overlay_keywords = (
         "display_transparente", "transparente", "txlaptime", "txdelta", "txfuel",
         "laptime2", "delta2", "fuel2", "lcd_lf", "lcd_rf", "lcd_lr", "lcd_rr",
+        "speedbkg",
     )
     skip_name_prefixes = ("CHAR_", "ENER_", "TAG_WATER", "TAG_OIL", "DRS_TAG", "IPAS_TAG")
 
@@ -287,7 +484,7 @@ def discover_display_meshes(
         if "windscreen" in mshader or "glass" in mname or "window" in mname or "mirro" in mname:
             continue
 
-        # Track AC1 floating 4-vertex overlay quads (e.g. 499P DISPLAY_TRANSPARENTE / LCD_LF..LR)
+        # Track AC1 floating 4-vertex overlay quads (e.g. 499P DISPLAY_TRANSPARENTE / LCD_LF..LR, Fiesta SPEEDBKG)
         if any(ok in path_low or ok in mname for ok in overlay_keywords) and len(km.positions) <= 8:
             res.overlay_skip_paths.add(km.node_path)
             continue
@@ -302,7 +499,7 @@ def discover_display_meshes(
         if is_led_or_tag:
             continue
 
-        bb = _mesh_world_bbox(km)
+        bb = _driver_component_bbox(km, sx)
         if bb is None:
             continue
         bmin, bmax, center = bb
@@ -312,7 +509,7 @@ def discover_display_meshes(
         screen_w = span_x
         screen_h = max(span_y, span_z * 0.7)
 
-        # Must be a realistic cockpit screen size (4.5 cm .. 62 cm wide, 2.2 cm .. 32 cm tall)
+        # Must be a realistic cockpit screen size (4.5 cm .. 62 cm wide, 2.2 cm .. 34 cm tall)
         if not (0.045 <= screen_w <= 0.62 and 0.022 <= screen_h <= 0.34):
             continue
         # Must sit inside cockpit height & longitudinal range
@@ -362,14 +559,35 @@ def discover_display_meshes(
             score -= 30.0
 
         if score >= 50.0:
-            aspect = max(1.1, min(3.2, screen_w / max(screen_h, 0.02)))
-            candidates.append((score, km.node_path, aspect))
+            aspect = max(0.75, min(3.2, screen_w / max(screen_h, 0.02)))
+            candidates.append((score, km.node_path, aspect, bmin, bmax))
 
     if candidates:
         candidates.sort(key=lambda item: item[0], reverse=True)
-        _, best_path, best_aspect = candidates[0]
+        _, best_path, best_aspect, best_min, best_max = candidates[0]
         res.primary_mesh_paths.add(best_path)
         res.screen_aspect = best_aspect
+
+        # Suppress coplanar AC1 LED/DRS/overlay quads sitting directly on the chosen display surface
+        # (e.g. ACFL F1 DRS_ON_0 / AVANCE / LED_KERS_0..19 that otherwise Z-fight over INT_DISPLAY!)
+        coplanar_overlay_tags = ("drs_on", "avance", "led_kers", "led_ers", "led_drs", "speedbkg")
+        pad = np.array([0.015, 0.015, 0.012], dtype=np.float32)
+        lo = best_min - pad
+        hi = best_max + pad
+        for km in kn5.meshes:
+            if km.node_path == best_path or km.node_path in res.overlay_skip_paths:
+                continue
+            pl = km.node_path.lower()
+            mat = kn5.materials[km.material_id] if 0 <= km.material_id < len(kn5.materials) else None
+            mn = (mat.name if mat else "").lower()
+            if not any(tag in pl or tag in mn for tag in coplanar_overlay_tags):
+                continue
+            bb = _mesh_world_bbox(km)
+            if bb is None:
+                continue
+            _, _, ctr = bb
+            if bool(np.all(ctr >= lo) and np.all(ctr <= hi)):
+                res.overlay_skip_paths.add(km.node_path)
 
     return res
 
@@ -381,17 +599,22 @@ def build_digital_display_bundle(
     has_turbo: bool = False,
     has_ers: bool = False,
     has_drs: bool = False,
+    width: int = 1024,
+    height: int = 512,
 ) -> Dict[str, bytes]:
     """Generate official Coherent UI HTML/CSS/JS cockpit telemetry display files.
 
     Uses Kunos's verified `../../common_assets/displays/js/cohtml.js` and `displays.js`
     and binds live to `ModelCurrentCar` (UICurrentCarState).
+    Supports both wide (1024x512) and compact/square (512x512) cockpit screens.
     """
     disp_root = f"content\\cars\\{car_id}\\displays"
-    safe_title = (display_name or car_id).replace("<", "").replace(">", "")[:28].upper()
+    safe_title = (display_name or car_id).replace("<", "").replace(">", "")[:26].upper()
     turbo_flag = "true" if has_turbo else "false"
     ers_flag = "true" if has_ers else "false"
     drs_flag = "true" if has_drs else "false"
+    is_compact = (width <= 640 or (width / max(1, height)) < 1.35)
+    body_cls = "cardisplay compact" if is_compact else "cardisplay"
 
     html = f"""<!DOCTYPE html>
 <html lang="en">
@@ -403,7 +626,7 @@ def build_digital_display_bundle(
     <link rel='stylesheet' type='text/css' href='display.css'>
     <script src='display.js'></script>
 </head>
-<body class="cardisplay"
+<body class="{body_cls}"
       data-mode="race1"
       data-page="race1"
       data-bind-car="CarDisplay.process({{{{ModelCurrentCar}}}})">
@@ -476,49 +699,51 @@ def build_digital_display_bundle(
 </html>
 """
 
-    css = """* {
+    css = f"""* {{
     box-sizing: border-box;
     margin: 0;
     padding: 0;
-}
-html, body {
-    width: 1024px;
-    height: 512px;
+}}
+html, body, body.cardisplay, body[data-page="off"] {{
+    width: {width}px;
+    height: {height}px;
     overflow: hidden;
     background: #070a0f;
     color: #f3f7ff;
+    opacity: 1 !important;
+    visibility: visible !important;
     font-family: Arial, Helvetica, sans-serif;
-}
-#dash {
-    width: 1024px;
-    height: 512px;
+}}
+#dash {{
+    width: {width}px;
+    height: {height}px;
     padding: 16px 22px 16px 22px;
     display: flex;
     flex-direction: column;
     background: #070a0f;
     border: 4px solid #1e293b;
-}
-#rpm-strip {
+}}
+#rpm-strip {{
     display: flex;
     flex-direction: row;
     justify-content: space-between;
     align-items: center;
     height: 26px;
     margin-bottom: 10px;
-}
-.rpm-led {
+}}
+.rpm-led {{
     width: 56px;
     height: 20px;
     border-radius: 4px;
     background: #1b2230;
     border: 1px solid #2b364a;
-}
-.rpm-led.on-g { background: #22c55e; border-color: #86efac; }
-.rpm-led.on-y { background: #facc15; border-color: #fef08a; }
-.rpm-led.on-r { background: #ef4444; border-color: #fca5a5; }
-.rpm-led.on-b { background: #38bdf8; border-color: #bae6fd; }
+}}
+.rpm-led.on-g {{ background: #22c55e; border-color: #86efac; }}
+.rpm-led.on-y {{ background: #facc15; border-color: #fef08a; }}
+.rpm-led.on-r {{ background: #ef4444; border-color: #fca5a5; }}
+.rpm-led.on-b {{ background: #38bdf8; border-color: #bae6fd; }}
 
-#rpm-bar-track {
+#rpm-bar-track {{
     width: 100%;
     height: 16px;
     background: #141b26;
@@ -526,46 +751,66 @@ html, body {
     overflow: hidden;
     margin-bottom: 14px;
     border: 1px solid #263244;
-}
-#rpm-bar-fill {
+}}
+#rpm-bar-fill {{
     width: 0%;
     height: 100%;
     background: #22c55e;
-}
-#rpm-bar-fill.high { background: #f59e0b; }
-#rpm-bar-fill.red { background: #ef4444; }
+}}
+#rpm-bar-fill.high {{ background: #f59e0b; }}
+#rpm-bar-fill.red {{ background: #ef4444; }}
 
-#main-grid {
+#main-grid {{
     display: flex;
     flex-direction: row;
     flex: 1;
     justify-content: space-between;
-}
-.col {
+}}
+.col {{
     display: flex;
     flex-direction: column;
     background: #0d131d;
     border: 2px solid #1f2b3d;
     border-radius: 8px;
     padding: 12px 14px;
-}
-.col-left { width: 300px; justify-content: space-between; }
-.col-center { width: 336px; align-items: center; justify-content: space-between; background: #0a1019; }
-.col-right { width: 316px; justify-content: space-between; }
+}}
+.col-left {{ width: 300px; justify-content: space-between; }}
+.col-center {{ width: 336px; align-items: center; justify-content: space-between; background: #0a1019; }}
+.col-right {{ width: 316px; justify-content: space-between; }}
 
-.card-title {
+/* Compact / square cockpit displays (512x512, e.g. Pagani cluster LCD, WRC Fiesta) */
+body.compact #dash {{ padding: 12px 14px; }}
+body.compact #rpm-strip {{ height: 22px; margin-bottom: 8px; }}
+body.compact .rpm-led {{ width: 26px; height: 18px; }}
+body.compact #rpm-bar-track {{ height: 14px; margin-bottom: 10px; }}
+body.compact #main-grid {{ flex-direction: column; }}
+body.compact .col-left {{ display: none; }}
+body.compact .col-center {{ width: 100%; flex: 1; padding: 10px 12px; margin-bottom: 10px; }}
+body.compact .col-right {{ width: 100%; padding: 10px 12px; flex-direction: row; flex-wrap: wrap; align-items: center; }}
+body.compact .col-right .kv-row {{ width: 48%; margin-bottom: 6px; padding: 4px 8px; }}
+body.compact .col-right .kv-row .v {{ font-size: 20px; }}
+body.compact .col-right .elec-grid {{ width: 100%; margin-bottom: 6px; }}
+body.compact .col-right .elec-pill {{ width: 31%; }}
+body.compact .col-right .bar-block {{ width: 100%; margin-bottom: 6px; }}
+body.compact .col-right #status-badges {{ width: 100%; }}
+body.compact #gear-box {{ font-size: 132px; line-height: 126px; }}
+body.compact #val-speed {{ font-size: 64px; line-height: 64px; }}
+body.compact #rpm-num {{ font-size: 24px; }}
+body.compact .badge {{ width: 48%; height: 32px; line-height: 30px; font-size: 16px; }}
+
+.card-title {{
     font-size: 16px;
     font-weight: bold;
     color: #7dd3fc;
     letter-spacing: 1px;
     text-align: center;
-}
-.tyre-grid {
+}}
+.tyre-grid {{
     display: flex;
     flex-wrap: wrap;
     justify-content: space-between;
-}
-.tyre-box {
+}}
+.tyre-box {{
     width: 128px;
     height: 62px;
     margin-bottom: 8px;
@@ -576,13 +821,13 @@ html, body {
     flex-direction: column;
     align-items: center;
     justify-content: center;
-}
-.tyre-box.cold { background: #1e3a5f; border-color: #38bdf8; }
-.tyre-box.hot { background: #7f1d1d; border-color: #ef4444; }
-.t-psi { font-size: 22px; font-weight: bold; color: #ffffff; }
-.t-tmp { font-size: 16px; color: #d1fae5; }
+}}
+.tyre-box.cold {{ background: #1e3a5f; border-color: #38bdf8; }}
+.tyre-box.hot {{ background: #7f1d1d; border-color: #ef4444; }}
+.t-psi {{ font-size: 22px; font-weight: bold; color: #ffffff; }}
+.t-tmp {{ font-size: 16px; color: #d1fae5; }}
 
-.kv-row {
+.kv-row {{
     display: flex;
     flex-direction: row;
     justify-content: space-between;
@@ -590,60 +835,60 @@ html, body {
     background: #111927;
     border-radius: 5px;
     padding: 6px 10px;
-}
-.kv-row .k { font-size: 16px; color: #94a3b8; font-weight: bold; }
-.kv-row .v { font-size: 22px; color: #f8fafc; font-weight: bold; }
-.kv-row .v.pos { color: #ef4444; }
-.kv-row .v.neg { color: #22c55e; }
-.kv-row .v.warn { color: #f97316; }
+}}
+.kv-row .k {{ font-size: 16px; color: #94a3b8; font-weight: bold; }}
+.kv-row .v {{ font-size: 22px; color: #f8fafc; font-weight: bold; }}
+.kv-row .v.pos {{ color: #ef4444; }}
+.kv-row .v.neg {{ color: #22c55e; }}
+.kv-row .v.warn {{ color: #f97316; }}
 
-#car-badge {
+#car-badge {{
     font-size: 15px;
     font-weight: bold;
     color: #94a3b8;
     letter-spacing: 1.5px;
     text-align: center;
-}
-#gear-box {
+}}
+#gear-box {{
     font-size: 176px;
     line-height: 166px;
     font-weight: bold;
     color: #facc15;
     text-align: center;
-}
-#gear-box.shift { color: #38bdf8; }
-#gear-box.lim { color: #ef4444; }
+}}
+#gear-box.shift {{ color: #38bdf8; }}
+#gear-box.lim {{ color: #ef4444; }}
 
-#speed-row {
+#speed-row {{
     display: flex;
     flex-direction: row;
     align-items: baseline;
     justify-content: center;
-}
-#val-speed {
+}}
+#val-speed {{
     font-size: 76px;
     line-height: 76px;
     font-weight: bold;
     color: #ffffff;
-}
-.unit {
+}}
+.unit {{
     font-size: 20px;
     color: #94a3b8;
     margin-left: 8px;
-}
-#rpm-num {
+}}
+#rpm-num {{
     font-size: 28px;
     font-weight: bold;
     color: #7dd3fc;
-}
-.unit-sm { font-size: 16px; color: #64748b; }
+}}
+.unit-sm {{ font-size: 16px; color: #64748b; }}
 
-.elec-grid {
+.elec-grid {{
     display: flex;
     flex-direction: row;
     justify-content: space-between;
-}
-.elec-pill {
+}}
+.elec-pill {{
     width: 88px;
     background: #172133;
     border: 1px solid #334155;
@@ -652,19 +897,19 @@ html, body {
     display: flex;
     flex-direction: column;
     align-items: center;
-}
-.elec-pill .ek { font-size: 13px; color: #94a3b8; }
-.elec-pill .ev { font-size: 22px; font-weight: bold; color: #38bdf8; }
+}}
+.elec-pill .ek {{ font-size: 13px; color: #94a3b8; }}
+.elec-pill .ev {{ font-size: 22px; font-weight: bold; color: #38bdf8; }}
 
-.bar-block {
+.bar-block {{
     display: flex;
     flex-direction: column;
     background: #111927;
     border-radius: 5px;
     padding: 6px 10px;
-}
-.bar-block.hidden { display: none; }
-.bar-hdr {
+}}
+.bar-block.hidden {{ display: none; }}
+.bar-hdr {{
     display: flex;
     flex-direction: row;
     justify-content: space-between;
@@ -672,29 +917,29 @@ html, body {
     font-weight: bold;
     color: #cbd5e1;
     margin-bottom: 5px;
-}
-.bar-bg {
+}}
+.bar-bg {{
     width: 100%;
     height: 16px;
     background: #1e293b;
     border-radius: 4px;
     overflow: hidden;
-}
-.bar-fg {
+}}
+.bar-fg {{
     width: 0%;
     height: 100%;
-}
-.boost-fg { background: #38bdf8; }
-.ers-fg { background: #22c55e; }
-.ers-fg.chg { background: #38bdf8; }
-.ers-fg.low { background: #f97316; }
+}}
+.boost-fg {{ background: #38bdf8; }}
+.ers-fg {{ background: #22c55e; }}
+.ers-fg.chg {{ background: #38bdf8; }}
+.ers-fg.low {{ background: #f97316; }}
 
-#status-badges {
+#status-badges {{
     display: flex;
     flex-direction: row;
     justify-content: space-between;
-}
-.badge {
+}}
+.badge {{
     width: 134px;
     height: 36px;
     line-height: 34px;
@@ -705,14 +950,20 @@ html, body {
     background: #1e293b;
     color: #64748b;
     border: 2px solid #334155;
-}
-.badge.drs-ready { background: #713f12; color: #fde047; border-color: #facc15; }
-.badge.drs-open { background: #14532d; color: #4ade80; border-color: #22c55e; }
-.badge.mode-on { background: #1e3a8a; color: #e0f2fe; border-color: #38bdf8; }
-.badge.ers-ovt { background: #7c2d12; color: #fed7aa; border-color: #f97316; }
+}}
+.badge.drs-ready {{ background: #713f12; color: #fde047; border-color: #facc15; }}
+.badge.drs-open {{ background: #14532d; color: #4ade80; border-color: #22c55e; }}
+.badge.mode-on {{ background: #1e3a8a; color: #e0f2fe; border-color: #38bdf8; }}
+.badge.ers-ovt {{ background: #7c2d12; color: #fed7aa; border-color: #f97316; }}
 """
 
-    js = f"""const CFG_HAS_TURBO = {turbo_flag};
+    js = f"""const eDisplayPages = {{
+    race1: "race1",
+    startup: "startup"
+}};
+const eDisplayModes = {{}};
+
+const CFG_HAS_TURBO = {turbo_flag};
 const CFG_HAS_ERS = {ers_flag};
 const CFG_HAS_DRS = {drs_flag};
 const CFG_REDLINE = {int(redline_rpm)};
@@ -758,6 +1009,11 @@ const CarDisplay = {{
         const eb = document.getElementById("ers-box");
         if (tb && !CFG_HAS_TURBO) tb.classList.add("hidden");
         if (eb && !CFG_HAS_ERS) eb.classList.add("hidden");
+        if (document.body) {{
+            document.body.dataset.page = "race1";
+            document.body.dataset.mode = "race1";
+            document.body.classList.add("loaded");
+        }}
     }},
 
     process: (c) => {{
@@ -766,6 +1022,11 @@ const CarDisplay = {{
                 COMMON.process(c);
             }}
         }} catch (_e) {{}}
+        if (document.body) {{
+            // Guard against common.css hiding body[data-page="off"] with opacity:0!
+            document.body.dataset.page = "race1";
+            document.body.style.opacity = "1";
+        }}
         if (!c) return;
         if (!CarDisplay._leds) CarDisplay.init();
 
@@ -780,8 +1041,11 @@ const CarDisplay = {{
             gEl.classList.toggle("shift", !!c.is_change_up_rpm);
             gEl.classList.toggle("lim", !!c.is_rpm_limiter_on);
         }}
+        const spVal = (typeof c.display_speed_kmh === "number" && c.display_speed_kmh > 0)
+            ? c.display_speed_kmh
+            : (typeof c.speed === "number" ? c.speed : 0);
         const spEl = document.getElementById("val-speed");
-        if (spEl) spEl.textContent = String(Math.max(0, Math.round(c.display_speed_kmh || 0)));
+        if (spEl) spEl.textContent = String(Math.max(0, Math.round(spVal)));
         const rEl = document.getElementById("val-rpm");
         if (rEl) rEl.textContent = String(rpm);
 
@@ -839,7 +1103,7 @@ const CarDisplay = {{
             delEl.classList.toggle("neg", ds < -0.01);
         }}
 
-        // Electronics
+        // Electronics (AC EVO sends brake_bias as 0.0..1.0 fraction!)
         const lf = c.low_frequency || {{}};
         const el = lf.electronics || {{}};
         const tcEl = document.getElementById("val-tc");
@@ -847,7 +1111,10 @@ const CarDisplay = {{
         const absEl = document.getElementById("val-abs");
         if (absEl && el.abs_level !== undefined) absEl.textContent = String(Math.round(el.abs_level));
         const bbEl = document.getElementById("val-bb");
-        if (bbEl && typeof el.brake_bias === "number") bbEl.textContent = el.brake_bias.toFixed(1) + "%";
+        if (bbEl && typeof el.brake_bias === "number") {{
+            const bbPct = el.brake_bias <= 1.05 ? (el.brake_bias * 100.0) : el.brake_bias;
+            bbEl.textContent = bbPct.toFixed(1) + "%";
+        }}
 
         // Turbo Boost
         const boost = typeof c.turbo_boost === "number" ? c.turbo_boost : 0;

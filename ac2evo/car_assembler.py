@@ -14,7 +14,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from google.protobuf import json_format
 
-from .ac1_reader import Ac1CarPackage, load_ac1_car
+from .ac1_reader import Ac1CarPackage, load_ac1_car, parse_float_str
+from .audio_converter import convert_ac1_native_audio_bank, find_ac1_car_bank
 from .driver_anim import build_driver_animations
 from .instruments_converter import (
     AnalogNeedleSpec,
@@ -22,8 +23,15 @@ from .instruments_converter import (
     build_digital_display_bundle,
     discover_analog_needles,
     discover_display_meshes,
+    discover_interior_light_overrides,
 )
 from .kspkg import KsPkgWriter
+from .lights_converter import (
+    ExteriorLightDiscovery,
+    build_car_lighting_system,
+    discover_exterior_lights,
+    populate_actor_physical_lights,
+)
 from .material_converter import ConvertedMaterialSet, convert_materials_and_textures
 from .mesh_converter import ConvertedMeshes, _find_node_world_pos, convert_meshes, inspect_ac1_wheel_dimensions
 from .physics_converter import ConvertedPhysics, convert_physics, match_car_tyres
@@ -40,6 +48,7 @@ from .texture_converter import (
 @dataclass
 class ConvertOptions:
     skin_name: Optional[str] = None
+    audio_mode: str = "native"           # "native" (port AC1 .bank w/ official fallback) | "official"
     audio_override_car_id: Optional[str] = None
     tyre_mesh_mode: str = "auto"         # "auto" | "evo" | "ac1"
     max_texture_size: int = 1024         # 512 | 1024 | 2048
@@ -178,6 +187,8 @@ def _build_actor_and_scene(
     has_body_shadow: bool,
     has_tyre_shadow: bool = False,
     is_race_car: bool = False,
+    display_size: Tuple[int, int] = (1024, 512),
+    lights_info: Optional[ExteriorLightDiscovery] = None,
 ) -> Tuple[bytes, bytes]:
     ActorData = get_message_class("ActorData")
     SceneData = get_message_class("SceneData")
@@ -231,13 +242,8 @@ def _build_actor_and_scene(
     _set_transform(sc.transform, pos=(0.0, car_h + 0.4, bmin[2] - 2.5), rot=(-8.0, 0.0, 0.0))
     sc.data.baseProperties.fov = 58.0
 
-    # 2. Headlights & tail lights (physical spot lights positioned at car nose/tail)
-    lf_light = c.lights.add()
-    lf_light.debug_name = "front left"
-    _set_transform(lf_light.transform, pos=(bmax[0] * 0.65, car_h * 0.45, bmax[2]), rot=(-82.0, 0.0, 0.0))
-    rf_light = c.lights.add()
-    rf_light.debug_name = "front right"
-    _set_transform(rf_light.transform, pos=(bmin[0] * 0.65, car_h * 0.45, bmax[2]), rot=(-82.0, 0.0, 0.0))
+    # 2. Headlights, tail/brake lights & rain light (real 3D physical emitters positioned from AC1 light meshes)
+    populate_actor_physical_lights(c, lights_info, bmin, bmax)
 
     # 3. Audio Events (matched official engine bank + official shared wheel/gearbox/brake/wind/backfire banks!)
     aud_type_enum = c.DESCRIPTOR.fields_by_name["audio_events"].message_type.fields_by_name["type"].enum_type
@@ -362,7 +368,7 @@ def _build_actor_and_scene(
     c.rear_camera.offset.z = bmin[2] - 0.1
     c.rear_camera.fov = 60.0
 
-    for lb in mats.light_batch_names[:16]:
+    for lb in mats.light_batch_names[:32]:
         c.lights_batches.batch_names.append(lb)
 
     if has_body_shadow:
@@ -397,8 +403,8 @@ def _build_actor_and_scene(
         disp = c.displays.add()
         disp.html = f"{car_root}\\displays\\display.html"
         disp.material = mats.primary_display_mat_path
-        disp.width = 1024
-        disp.height = 512
+        disp.width = int(display_size[0])
+        disp.height = int(display_size[1])
         disp.display_enum = 1  # DisplayEnum_1
         c.dash_in_hud = 0
     else:
@@ -687,16 +693,20 @@ def _build_instruments_and_tests(
     phys: ConvertedPhysics,
     needle_specs: Dict[str, AnalogNeedleSpec],
     matched_needle_bones: Dict[str, str],
+    lights_info: Optional[ExteriorLightDiscovery] = None,
+    is_race_car: bool = False,
 ) -> Dict[str, bytes]:
     car_root = f"content\\cars\\{car_id}"
     files: Dict[str, bytes] = {}
 
-    LightSys = get_message_class("CarLightingSystemData")
     LedSys = get_message_class("CarLedSystemData")
     Backfire = get_message_class("CarExhaustBackFireData")
     TestData = get_message_class("CarTestData")
 
-    files[f"{car_root}\\instruments\\{car_id}.carlightingsystem"] = LightSys().SerializeToString()
+    files[f"{car_root}\\instruments\\{car_id}.carlightingsystem"] = build_car_lighting_system(
+        lights_info=lights_info,
+        is_race_car=is_race_car,
+    )
     analog_bytes, _ = build_analogic_system(
         specs=needle_specs,
         matched_bones=matched_needle_bones,
@@ -767,13 +777,37 @@ def convert_ac1_car_to_evo(
         brand = str(car.ui_info.get("brand") or "").strip() or display_name.split()[0]
         year = _infer_year(car.ui_info, display_name)
 
-        report(24, "Discovering analog gauge needles & cockpit digital displays...")
+        report(24, "Discovering gauges, digital displays, exterior lights & blurred wheel nodes...")
         lod0_kn5 = car.kn5_lods[0][1]
         needle_specs = discover_analog_needles(car)
         early_steer_pivot = _find_node_world_pos(lod0_kn5, ("STEER_HR", "STEERING_WHEEL", "STEER_BASE", "STEER_LR"))
         disp_info = discover_display_meshes(car, lod0_kn5, steer_pivot=early_steer_pivot)
+        raw_int_lights = discover_interior_light_overrides(car, lod0_kn5)
+        interior_light_meshes: Dict[str, Tuple[int, Tuple[float, float, float]]] = {}
+        if raw_int_lights:
+            for km in lod0_kn5.meshes:
+                toks = [t.upper() for t in km.node_path.split("/") if t]
+                for tok in reversed(toks):
+                    if tok in raw_int_lights:
+                        interior_light_meshes.setdefault(tok, (km.material_id, raw_int_lights[tok]))
+                        break
 
-        report(28, f"Converting {len(lod0_kn5.materials)} materials & textures to AC EVO PBR...")
+        ext_lights = discover_exterior_lights(car, lod0_kn5)
+        exterior_light_meshes = {
+            k: (s.material_id, s.f1_rgb, s.f2_rgb, s.color_rgb, s.role_tag)
+            for k, s in ext_lights.mesh_specs.items()
+        }
+
+        # Collect ALL high-speed blurred wheel node names from AC1 blurred_objects.ini (prevents ghosting!)
+        blur_node_names = set()
+        blur_ini = car.get_ini("blurred_objects.ini")
+        for bsec_k, bsec in blur_ini.items():
+            if bsec_k.upper().startswith("OBJECT_"):
+                bname = (bsec.get("NAME") or "").strip()
+                if bname and parse_float_str(bsec.get("MIN_SPEED"), 0.0) > 0.0:
+                    blur_node_names.add(bname.upper())
+
+        report(28, f"Converting {len(lod0_kn5.materials)} materials, VehicleLights & textures to AC EVO PBR...")
         kn5_tex_bytes = {k: v.data for k, v in lod0_kn5.textures.items()}
         mat_set = convert_materials_and_textures(
             car_id=car_id,
@@ -782,12 +816,14 @@ def convert_ac1_car_to_evo(
             skin_textures=car.skin_textures,
             max_tex_dim=opts.max_texture_size,
             emit_display_material=bool(disp_info.primary_mesh_paths),
+            interior_light_meshes=interior_light_meshes or None,
+            exterior_light_meshes=exterior_light_meshes or None,
         )
         all_warnings.extend(mat_set.warnings)
 
-        report(52, "Converting 3D meshes, wheel hubs, interior, steering, needles & mirrors...")
+        report(52, "Converting 3D meshes, coaxial wheel hubs, interior, steering, needles & mirrors...")
         # Inspect AC1 3D rim vs tyre dimensions before finalizing wheel meshes so 'auto' mode NEVER detaches rim & tyre!
-        wheel_dims = inspect_ac1_wheel_dimensions(lod0_kn5, mat_set)
+        wheel_dims = inspect_ac1_wheel_dimensions(lod0_kn5, mat_set, blur_node_names=blur_node_names)
         effective_tyre_mode = opts.tyre_mesh_mode
         if effective_tyre_mode == "auto" and wheel_dims.get("has_separable_tyres"):
             pre_ft, pre_rt = match_car_tyres(
@@ -833,6 +869,7 @@ def convert_ac1_car_to_evo(
             analog_needle_nodes=set(needle_specs.keys()),
             display_mesh_paths=disp_info.primary_mesh_paths,
             skip_mesh_paths=disp_info.overlay_skip_paths,
+            blur_node_names=blur_node_names,
         )
         all_warnings.extend(meshes.warnings)
 
@@ -848,16 +885,40 @@ def convert_ac1_car_to_evo(
         )
         all_warnings.extend(phys.warnings)
 
-        report(76, "Assembling official .moddedcarcontent, .actor, .scene, presets & skins...")
+        report(74, "Porting native AC1 FMOD engine audio (or matching official ACE sound bank)...")
+        extra_files: Dict[str, bytes] = {}
         audio = catalog.match_audio(
             turbo=phys.has_turbo,
             redline=phys.redline_rpm,
             car_name_hint=f"{brand} {display_name} {car_id}",
             override_car_id=opts.audio_override_car_id,
         )
+        audio_label_out = audio.bank_path
+        if opts.audio_mode == "native" and not opts.audio_override_car_id:
+            ac1_bank_path = find_ac1_car_bank(car.root_dir, car.car_id)
+            if ac1_bank_path is not None:
+                native_aud = convert_ac1_native_audio_bank(
+                    car_id=car_id,
+                    ac1_bank_path=ac1_bank_path,
+                    redline_rpm=phys.redline_rpm,
+                    env=env,
+                    prefer_high_rev=(phys.redline_rpm >= 9600.0),
+                )
+                if native_aud is not None:
+                    extra_files[native_aud.bank_pkg_path] = native_aud.bank_bytes
+                    audio = AudioBankPreset(
+                        car_id=f"native:{car_id}",
+                        bank_path=native_aud.bank_pkg_path,
+                        event_int=native_aud.event_int,
+                        event_ext=native_aud.event_ext,
+                        cylinders=audio.cylinders,
+                        turbo=phys.has_turbo,
+                        redline=int(round(phys.redline_rpm)),
+                        label=f"Native AC1 ({native_aud.ac1_bank_name}, {native_aud.ac1_samples_used}/{native_aud.total_slots} slots)",
+                    )
 
+        report(78, "Assembling official .moddedcarcontent, .actor, .scene, lighting, presets & skins...")
         # Body & tyre shadow textures (standalone so both retail game & SDK Editor load with zero warnings)
-        extra_files: Dict[str, bytes] = {}
         has_body_shadow = False
         if car.body_shadow_png:
             bs_ct = convert_raw_texture(car.body_shadow_png, is_srgb=False, max_dim=512, source_name="body_shadow.png")
@@ -883,6 +944,7 @@ def convert_ac1_car_to_evo(
         extra_files[f"{car_root}\\animations\\{car_id}_driver_steer.animation"] = steer_anim_bytes
 
         # Coherent UI digital cockpit display files (HTML/CSS/JS bound to ModelCurrentCar)
+        display_size = (512, 512) if disp_info.screen_aspect < 1.35 else (1024, 512)
         if meshes.has_display_mesh and mat_set.primary_display_mat_path:
             extra_files.update(
                 build_digital_display_bundle(
@@ -892,6 +954,8 @@ def convert_ac1_car_to_evo(
                     has_turbo=phys.has_turbo,
                     has_ers=phys.has_ers,
                     has_drs=phys.has_drs,
+                    width=display_size[0],
+                    height=display_size[1],
                 )
             )
 
@@ -912,9 +976,18 @@ def convert_ac1_car_to_evo(
             has_body_shadow,
             has_tyre_shadow=has_tyre_shadow,
             is_race_car=(p1 == 1),
+            display_size=display_size,
+            lights_info=ext_lights,
         )
         preset_files = _build_presets_and_skins(car_id, display_name, brand, meshes, mat_set, phys)
-        inst_files = _build_instruments_and_tests(car_id, phys, needle_specs, meshes.matched_needle_bones)
+        inst_files = _build_instruments_and_tests(
+            car_id,
+            phys,
+            needle_specs,
+            meshes.matched_needle_bones,
+            lights_info=ext_lights,
+            is_race_car=(p1 == 1),
+        )
 
         # Combine every official file into one map
         pkg_files: Dict[str, bytes] = {}

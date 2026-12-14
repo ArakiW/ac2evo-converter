@@ -87,6 +87,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
             src_path = _resolve_car_source(raw_src, env)
             opts = ConvertOptions(
                 skin_name=args.skin,
+                audio_mode=args.audio_mode,
                 audio_override_car_id=args.audio,
                 tyre_mesh_mode=args.tyre_mesh,
                 max_texture_size=args.max_tex,
@@ -153,6 +154,7 @@ def build_parser() -> argparse.ArgumentParser:
     pc = sub.add_parser("convert", help="Convert one or more AC1 car folders/.zips and install into AC EVO")
     pc.add_argument("sources", nargs="+", help="AC1 car folder path, .zip archive, or Steam AC1 car folder name")
     pc.add_argument("--skin", default=None, help="Specific AC1 skin folder name to bake")
+    pc.add_argument("--audio-mode", choices=("native", "official"), default="native", help="Engine audio mode: native AC1 .bank porting (default) or official ACE banks")
     pc.add_argument("--audio", default=None, help="Override AC EVO stock engine audio car ID (e.g. ks_audi_r8_v10_performance)")
     pc.add_argument("--tyre-mesh", choices=("auto", "evo", "ac1"), default="auto", help="Tyre mesh strategy")
     pc.add_argument("--max-tex", type=int, choices=(512, 1024, 2048), default=1024, help="Max texture dimension (default 1024)")

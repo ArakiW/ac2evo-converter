@@ -44,7 +44,7 @@ Before running the converter, make sure you have installed via **Steam**:
 
 #### Option 1: Portable Windows EXE (Recommended — No Python Needed)
 
-1. Download the latest `AC2EVO_Converter_v0.10.0_win64.zip` from **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)**.
+1. Download the latest `AC2EVO_Converter_v0.11.0_win64.zip` from **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)**.
 2. **Extract the full archive** to any folder (keep `AC2EVO_Converter.exe` next to its `_internal` folder).
 3. Double-click `AC2EVO_Converter.exe`, select one or multiple AC1 cars (`Ctrl`/`Shift`), and click **Convert & Install to Assetto Corsa EVO**.
 4. Packages are automatically installed to `%USERPROFILE%\Saved Games\ACE\mods\` (compatible with NTFS junctions to store mods on `D:` drive). Launch AC EVO and drive.
@@ -65,8 +65,11 @@ python -m ac2evo doctor
 # Search locally installed AC1 cars
 python -m ac2evo list-ac1 --filter ferrari
 
-# Batch convert and install
+# Batch convert and install (ports native AC1 FMOD engine sound by default)
 python -m ac2evo convert ks_pagani_huayra_bc acfl_f1_2024_redbull
+
+# Force matching one of the 81 official AC EVO sound banks instead of native AC1 audio
+python -m ac2evo convert ks_pagani_huayra_bc --audio-mode official
 
 # Export unpacked official SDK workspace for manual fine-tuning
 python -m ac2evo convert ks_pagani_huayra_bc --workspace
@@ -75,14 +78,16 @@ python -m ac2evo convert ks_pagani_huayra_bc --workspace
 python scripts/build_release_package.py
 ```
 
-### ✨ Core Highlights (v0.10.0)
+### ✨ Core Highlights (v0.11.0)
 
 - **Official 0.10.0 `.kspkg` Pipeline**: Reads official Protobuf descriptors from your local AC EVO / SDK installation and builds spec-compliant 64 MiB sorted hash-table `.kspkg` archives with 64KB linear-tiled `.texturemips`.
+- **Wheel Rotation Axis Alignment & Zero Blur Ghosting (New in v0.11.0)**: Automatically removes baked KN5 static camber tilt so wheels spin strictly around their true coaxial X-axis, recenters outer rim geometry in YZ with synchronized `HUB_*` bone compensation, and filters AC1 `blurred_objects.ini` blur meshes to eliminate double-wheel / chrome-over-tyre ghosting.
+- **Full Native AC EVO Car Lighting Module (New in v0.11.0)**: Parses AC1 `lights.ini` to build official `VehicleLight` materials with per-channel `FunctionMask1`/`FunctionMask2` textures, 3-stage `CarLightingSystemData` (DRL, low beam, high beam, brake, reverse, fog/rain/F1 pit-limiter blinkers, turn signals/hazards), and 3D physical emitters positioned from real lamp geometry.
+- **Native AC1 FMOD Sound Bank Porting (New in v0.11.0)**: Decodes AC1 `sfx/*.bank` engine loops directly via AC EVO's own `fmod.dll`, pitch-matches and crossfades them into a compact 32 kHz PCM16 AC EVO FMOD 2.03 `.bank` bound to collision-free official event slots (with automatic fallback to 81 official sound banks).
+- **Dashboard Gauges, Analog Needles & Coherent UI Displays**: Extracts alpha opacity masks and `lights.ini` emissives so analog needles/dials render cleanly, splits multi-screen cockpits (`INT_DISPLAY.material`), and drives live Coherent UI telemetry (RPM, gear, speed, boost, ERS, DRS).
 - **351 Official Shared Tyres & Rim-Fit Guard**: Indexes official F1 2025 slicks, GT3 slicks & road tyres with 3D rim-wrap verification and `EXT_TYRE` crash protection.
-- **3D Meshes & PBR Materials**: Splits exterior, interior, wheel hubs, brake discs & mirrors, mapping to Kunos official paint and glass shaders.
-- **Physics, Hybrid ERS & Reverse Gear**: Converts torque/coast/suspension/aero curves, maps hybrid ERS/KERS & free-roam DRS, and fixes sequential `lockN` / reverse gear ratios.
-- **1:1 Garage Thumbnails & 81 Official Sounds**: Generates `1024×1024` aspect-preserved garage cards and auto-matches official FMOD engine sound banks.
-- **Optional Official SDK Project Export**: Export unpacked projects to polish gauges, lights, and liveries inside `AssettoCorsaEVOEditor.exe`.
+- **Physics, Hybrid ERS, Reverse Gear & 201-Frame Driver IK**: Converts torque/coast/suspension/aero curves, hybrid ERS/KERS & free-roam DRS, fixes sequential `lockN` / reverse ratios, and synthesizes analytical palm-on-rim steering animations.
+- **1:1 Garage Thumbnails & Optional Official SDK Project Export**: Generates `1024×1024` aspect-preserved garage cards and optionally exports unpacked workspaces to polish details inside `AssettoCorsaEVOEditor.exe`.
 
 ### ⚖️ Disclaimer
 
@@ -116,7 +121,7 @@ python scripts/build_release_package.py
 
 #### 方式一：下载绿色免安装 EXE（推荐，无需 Python）
 
-1. 前往 **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)** 下载最新 `AC2EVO_Converter_v0.10.0_win64.zip`。
+1. 前往 **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)** 下载最新 `AC2EVO_Converter_v0.11.0_win64.zip`。
 2. **完整解压**到任意目录（保持 `AC2EVO_Converter.exe` 与同级 `_internal` 文件夹在一起）。
 3. 双击 `AC2EVO_Converter.exe`，在左侧勾选要转换的车辆（支持 `Ctrl/Shift` 多选），点击 **「一键转换并安装到 Assetto Corsa EVO」**。
 4. 转换完成后自动写入 `%USERPROFILE%\Saved Games\ACE\mods\`（兼容 NTFS 目录联接迁移到 D 盘以节省 C 盘空间），启动 AC EVO 即可游玩。
@@ -137,8 +142,11 @@ python -m ac2evo doctor
 # 搜索本地已安装的 AC1 车辆
 python -m ac2evo list-ac1 --filter ferrari
 
-# 一键批量转换并安装
+# 一键批量转换并安装（默认自动移植 AC1 原生引擎声浪）
 python -m ac2evo convert ks_pagani_huayra_bc acfl_f1_2024_redbull
+
+# 强制改为匹配 81 套官方 AC EVO 声浪
+python -m ac2evo convert ks_pagani_huayra_bc --audio-mode official
 
 # 导出未封包的官方 SDK 可编辑工程目录（便于进入官方 SDK 细调）
 python -m ac2evo convert ks_pagani_huayra_bc --workspace
@@ -147,14 +155,16 @@ python -m ac2evo convert ks_pagani_huayra_bc --workspace
 python scripts/build_release_package.py
 ```
 
-### ✨ 当前版本核心特性（v0.10.0）
+### ✨ 当前版本核心特性（v0.11.0）
 
 - **官方 0.10.0 `.kspkg` 管线**：自动从本机已安装的 AC EVO / SDK 提取官方 Protobuf 描述符，按 64 MiB 排序哈希表 + 1 MiB 对齐 + 64KB 线性分块 `.texturemips` 规范打包。
+- **轮胎旋转轴 3D 对齐与零重影（v0.11.0 新增）**：自动消除 AC1 KN5 轮毂自带的静态倾角歪斜，外圈轮缘 YZ 质心同轴归零并同步补偿 `HUB_*` 骨骼；自动解析 `blurred_objects.ini` 彻底消除高速残影双轮重影与金属覆盖轮胎问题。
+- **完整官方车灯模块（v0.11.0 新增）**：自动解析 AC1 `lights.ini`，生成官方 `VehicleLight` 材质与 `FunctionMask1`/`FunctionMask2` 分通道贴图、3 档 `CarLightingSystemData`（日行/近光/远光/刹车/倒车/转向双闪/雾灯与 F1 Pit 限速闪烁雨灯）及按真实灯具位置摆放的 3D 物理光源。
+- **AC1 原生声浪自动移植（v0.11.0 新增）**：调用本机 AC EVO 自带 `fmod.dll` 直接解码 AC1 `sfx/*.bank` 引擎声浪循环，按转速精准重采样并编译为符合 AC EVO FMOD 2.03 规范的原生 `.bank`（绑定至无冲突的官方事件槽；原车无声浪时自动回退至 81 套官方声浪）。
+- **机械仪表指针与座舱 Coherent UI 数显**：自动提取 Alpha 透明通道与 `lights.ini` 自发光修复表盘遮挡与指针不亮问题；支持多屏座舱自动拆分（`INT_DISPLAY.material`）与实时遥测显示（转速/档位/车速/涡轮/ERS/DRS）。
 - **351 款官方共享轮胎 + 轮毂防脱节**：全量索引官方 F1 / GT3 光头胎与街车胎，3D 轮毂贴合自动判定 + `EXT_TYRE` 渲染防闪退。
-- **3D 模型与 PBR 材质自动映射**：自动拆分车身、内饰、轮毂、刹车盘与三后视镜，映射 Kunos 官方车漆与玻璃材质基底。
-- **物理曲线 + 混动 / 倒档适配**：转换引擎动力/滑行/悬架/气动曲线，自动适配混动 ERS / KERS、尾翼 DRS、倒档齿比与转向齿比方向。
-- **1:1 车库缩略图 + 81 套官方声浪**：1024×1024 等比缩略图防压扁，按车型与缸数智能匹配官方 FMOD 声浪。
-- **支持导出官方 SDK 工程**：可一键导出解包工程目录，在官方 `AssettoCorsaEVOEditor.exe` 中继续精修细节。
+- **物理曲线 + 混动 / 倒档 + 201 帧车手双手 IK**：转换引擎动力/滑行/悬架/气动曲线，适配混动 ERS / KERS、全赛道 DRS、倒档齿比与 201 帧手掌贴合方向盘转向动画。
+- **1:1 车库缩略图 + 导出官方 SDK 工程**：1024×1024 等比展厅缩略图防压扁，可一键导出解包工程目录进入官方 `AssettoCorsaEVOEditor.exe` 继续精修。
 
 ### ⚖️ 免责声明
 

@@ -13,7 +13,9 @@ from .texture_converter import (
     bake_ac1_detail_albedo,
     convert_raw_texture,
     extract_alpha_mask_texture,
+    extract_opacity_mask_texture,
     is_flat_normal_map,
+    make_emissive_texture,
     make_solid_texture,
     split_ac1_txmaps,
 )
@@ -51,6 +53,10 @@ class ConvertedMaterialSet:
     primary_disc_mat_path: Optional[str] = None
     primary_display_mat_path: Optional[str] = None
     mirror_mat_paths: Dict[str, str] = field(default_factory=dict)
+    # NODE_NAME_UPPER (from AC1 lights.ini interior entries) -> (lit_batch_name, lit_material_pkg_path)
+    lit_mesh_mat_map: Dict[str, Tuple[str, str]] = field(default_factory=dict)
+    # NODE_NAME_UPPER (from AC1 lights.ini exterior entries) -> (ext_light_batch_name, VehicleLight_mat_pkg_path)
+    ext_light_mesh_mat_map: Dict[str, Tuple[str, str]] = field(default_factory=dict)
     light_batch_names: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
 
@@ -185,7 +191,7 @@ def _build_official_mirror_material(MatMsg, slot_idx: int) -> bytes:
 
 
 def _build_official_display_material(MatMsg) -> bytes:
-    """Build cockpit display material inheriting Kunos INT_DISPLAY.material for Coherent UI HTML rendering."""
+    """Build cockpit display material matching Kunos common_assets INT_DISPLAY.material identically."""
     dm = MatMsg()
     dm.materialType = "UberVehicleInteriorMaterial"
     dm.baseMaterialPath = r"content\cars\common_assets\materials\INT_DISPLAY.material"
@@ -194,7 +200,7 @@ def _build_official_display_material(MatMsg) -> bytes:
     dm.cullMode = CULL_FRONT
     _set_var_float(dm, "AmbientOcclusion", 1.0)
     _set_var_float(dm, "Base_AmbientOcclusion", 0.30)
-    _set_var_vec4(dm, "Base_Basecolor", 0.011, 0.014, 0.016, 0.0)
+    _set_var_vec4(dm, "Base_Basecolor", 0.011175, 0.014355, 0.015996, 0.0)
     _set_var_float(dm, "Base_ClearCoat", 0.20)
     _set_var_float(dm, "Base_ClearCoatRoughness", 0.20)
     _set_var_float(dm, "Base_HasAmbientOcclusionMap", 0.0)
@@ -211,9 +217,25 @@ def _build_official_display_material(MatMsg) -> bytes:
     _set_var_float(dm, "Base_TriplanarSharpness", 5.0)
     _set_var_vec2(dm, "Base_UVscale", 1.0, 1.0)
     _set_var_float(dm, "Global_AmbientOcclusionLevel", 1.0)
+    _set_var_float(dm, "HasBaseColorMap", 1.0)
+    _set_var_float(dm, "HasNormalMap", 1.0)
+    _set_var_float(dm, "HasRoughnessMap", 1.0)
+    _set_var_float(dm, "MicroShadows", 0.5)
+    _set_var_float(dm, "NormalScale", 1.0)
+    _set_var_float(dm, "R_1", 1.0)
+    _set_var_float(dm, "Red_AmbientOcclusion", 0.6)
     _set_var_float(dm, "Reflectance", 0.5)
     _set_var_float(dm, "Roughness", 0.8)
+    _set_var_vec4(dm, "Splatmap_Constant", 1.0, 0.0, 0.0, 0.0)
+    _set_var_float(dm, "Splatmap_UseConstant", 1.0)
     _set_var_vec2(dm, "UVscale", 1.0, 1.0)
+    _set_var_vec4(dm, "ksBaseColor", 0.50193, 0.50193, 0.50193, 1.0)
+    _set_var_float(dm, "ksF0Percentage", 1.0)
+    _set_var_float(dm, "ksHasBaseColorMap", 1.0)
+    _set_var_float(dm, "ksHasNormalMap", 1.0)
+    _set_var_float(dm, "ksHasRoughnessMap", 1.0)
+    _set_var_float(dm, "ksNormalScale", 1.0)
+    _set_var_float(dm, "ksTransparancy", 1.0)
     _set_res(dm, "RoughnessMap", r"editor\textures\default_material\roughness2.texture")
     _set_res(dm, "txDiffuse", r"editor\textures\default_material\albedo2.texture")
     _set_res(dm, "txRoughness", r"editor\textures\default_material\roughness2.texture")
@@ -227,6 +249,8 @@ def convert_materials_and_textures(
     skin_textures: Dict[str, bytes],
     max_tex_dim: int = 1024,
     emit_display_material: bool = False,
+    interior_light_meshes: Optional[Dict[str, Tuple[int, Tuple[float, float, float]]]] = None,
+    exterior_light_meshes: Optional[Dict[str, Tuple[int, Tuple[int, int, int], Tuple[int, int, int], Tuple[float, float, float], str]]] = None,
 ) -> ConvertedMaterialSet:
     """Convert all AC1 KN5 materials & referenced textures into AC EVO protobuf assets."""
     MatMsg = get_message_class("MaterialData")
@@ -245,6 +269,8 @@ def convert_materials_and_textures(
     split_maps_cache: Dict[str, Tuple[str, str]] = {}
     baked_detail_cache: Dict[Tuple[str, str, bool, int], str] = {}
     alpha_mask_cache: Dict[str, str] = {}
+    opacity_mask_cache: Dict[str, Optional[str]] = {}
+    emissive_tex_cache: Dict[Tuple[str, int, int, int, bool, bool], str] = {}
 
     def lookup_raw(ac1_tex_name: str) -> Optional[bytes]:
         if not ac1_tex_name:
@@ -322,6 +348,55 @@ def convert_materials_and_textures(
         ct = extract_alpha_mask_texture(raw, rgb_fill=(14, 14, 14), max_dim=min(max_tex_dim, 512), source_name=ac1_tex_name)
         tex_pkg = _register_converted_tex(stem, ct)
         alpha_mask_cache[kl] = tex_pkg
+        return tex_pkg
+
+    def ensure_opacity_mask(ac1_tex_name: str) -> Optional[str]:
+        """Extract single-channel alpha into R=G=B linear texture for AC EVO `Base_OpacityMap`."""
+        if not ac1_tex_name:
+            return None
+        kl = ac1_tex_name.lower()
+        if kl in opacity_mask_cache:
+            return opacity_mask_cache[kl]
+        raw = lookup_raw(ac1_tex_name)
+        if raw is None:
+            opacity_mask_cache[kl] = None
+            return None
+        ct = extract_opacity_mask_texture(raw, max_dim=max_tex_dim, source_name=ac1_tex_name)
+        if ct is None:
+            opacity_mask_cache[kl] = None
+            return None
+        stem = sanitize_name(ac1_tex_name.rsplit(".", 1)[0], max_len=50) + "_op"
+        tex_pkg = _register_converted_tex(stem, ct)
+        opacity_mask_cache[kl] = tex_pkg
+        return tex_pkg
+
+    def ensure_emissive_map(
+        ac1_tex_name: str,
+        rgb: Tuple[float, float, float],
+        use_alpha_mask: bool = False,
+        lift_dark_rgb: bool = False,
+    ) -> str:
+        peak = max(rgb[0], rgb[1], rgb[2], 1e-4)
+        rq = int(round(min(1.0, max(0.0, rgb[0] / peak)) * 20))
+        gq = int(round(min(1.0, max(0.0, rgb[1] / peak)) * 20))
+        bq = int(round(min(1.0, max(0.0, rgb[2] / peak)) * 20))
+        kl = (ac1_tex_name or "").lower()
+        ck = (kl, rq, gq, bq, use_alpha_mask, lift_dark_rgb)
+        if ck in emissive_tex_cache:
+            return emissive_tex_cache[ck]
+        raw = lookup_raw(ac1_tex_name) if ac1_tex_name else None
+        ct = make_emissive_texture(
+            raw,
+            emissive_rgb=rgb,
+            max_dim=max_tex_dim,
+            use_alpha_mask=use_alpha_mask,
+            lift_dark_rgb=lift_dark_rgb,
+            source_name=ac1_tex_name or "emissive_solid",
+        )
+        base_stem = sanitize_name((ac1_tex_name or "emiss").rsplit(".", 1)[0], max_len=40)
+        stem = f"{base_stem}_e_{rq}_{gq}_{bq}"
+        tex_pkg = _register_converted_tex(stem, ct)
+        emissive_tex_cache[ck] = tex_pkg
         return tex_pkg
 
     def ensure_split_txmaps(ac1_maps_name: str) -> Optional[Tuple[str, str]]:
@@ -623,10 +698,18 @@ def convert_materials_and_textures(
                 _set_var_float(msg, "Base_Roughness", est_rough)
                 _set_var_float(msg, "Base_Metalness", est_metal)
 
-            # Opacity map for alpha-tested / alpha-blended decals using diffuse alpha
-            if (amat.alpha_tested or amat.blend_mode in (1, 2)) and diff_pkg:
-                _set_res(msg, "Base_OpacityMap", diff_pkg)
-                _set_var_float(msg, "Base_HasOpacityMap", 1.0)
+            # Opacity map: AC EVO UberVehicleMaterial samples Base_OpacityMap.r (BC4 grayscale mask),
+            # NOT the RGBA diffuse alpha channel! Extract the actual alpha channel into `*_op.texture`.
+            op_src_tex = tx_norm if uses_norm_cutout else ("" if is_null_diff else tx_diff)
+            if (amat.alpha_tested or amat.blend_mode in (1, 2)) and op_src_tex:
+                op_pkg = ensure_opacity_mask(op_src_tex)
+                if op_pkg:
+                    _set_res(msg, "Base_OpacityMap", op_pkg)
+                    _set_var_float(msg, "Base_HasOpacityMap", 1.0)
+                else:
+                    _set_var_float(msg, "Base_HasOpacityMap", 0.0)
+                    if not uses_norm_cutout:
+                        msg.blendMode = BLEND_OPAQUE
             else:
                 _set_var_float(msg, "Base_HasOpacityMap", 0.0)
 
@@ -651,6 +734,16 @@ def convert_materials_and_textures(
             em_sum = sum(ks_emissive)
             if em_sum > 0.02:
                 em_max = max(ks_emissive)
+                em_src_tex = "" if is_null_diff else tx_diff
+                has_op = bool((amat.alpha_tested or amat.blend_mode in (1, 2)) and op_src_tex)
+                em_pkg = ensure_emissive_map(
+                    em_src_tex,
+                    ks_emissive,
+                    use_alpha_mask=has_op,
+                    lift_dark_rgb=False,
+                )
+                _set_res(msg, "Base_EmissiveMap", em_pkg)
+                _set_var_float(msg, "Base_HasEmissiveMap", 1.0)
                 _set_var_vec4(
                     msg,
                     "Base_EmissiveColor",
@@ -659,8 +752,9 @@ def convert_materials_and_textures(
                     ks_emissive[2] / max(em_max, 1e-4),
                     1.0,
                 )
-                _set_var_float(msg, "Base_EmissiveIntensity", min(15.0, em_max))
+                _set_var_float(msg, "Base_EmissiveIntensity", min(8.0, max(1.2, em_max)))
             else:
+                _set_var_float(msg, "Base_HasEmissiveMap", 0.0)
                 _set_var_vec4(msg, "Base_EmissiveColor", 0.0, 0.0, 0.0, 0.0)
                 _set_var_float(msg, "Base_EmissiveIntensity", 0.0)
 
@@ -679,9 +773,156 @@ def convert_materials_and_textures(
     # Always guarantee dedicated mirror_0/1/2 materials exist so mesh_converter can route any mirror mesh cleanly
     _ensure_mirror_materials()
 
+    # Clone dedicated glowing materials for interior gauges/needles illuminated by AC1 `lights.ini`
+    # (e.g. Pagani g_Arrow_RPM..OilTemp + g_Dispay_Light share INT_Decal with non-lit glass/trim!)
+    if interior_light_meshes:
+        lit_clone_cache: Dict[Tuple[int, int, int, int], Tuple[str, str]] = {}
+        for node_up, (mat_idx, rgb) in interior_light_meshes.items():
+            if mat_idx not in out.mat_map or not (0 <= mat_idx < len(ac1_materials)):
+                continue
+            orig_batch, orig_mat_pkg, orig_cat = out.mat_map[mat_idx]
+            if orig_cat in ("mirror", "glass_ext", "glass_int"):
+                continue
+            em_max = max(rgb[0], rgb[1], rgb[2], 1e-4)
+            rq = int(round(min(1.0, max(0.0, rgb[0] / em_max)) * 20))
+            gq = int(round(min(1.0, max(0.0, rgb[1] / em_max)) * 20))
+            bq = int(round(min(1.0, max(0.0, rgb[2] / em_max)) * 20))
+            ck = (mat_idx, rq, gq, bq)
+            if ck in lit_clone_cache:
+                out.lit_mesh_mat_map[node_up] = lit_clone_cache[ck]
+                continue
+            orig_bytes = out.material_files.get(orig_mat_pkg)
+            if not orig_bytes:
+                continue
+            amat = ac1_materials[mat_idx]
+            tx_diff = (amat.textures.get("txDiffuse") or amat.textures.get("txDetail") or "")
+            is_null_d = tx_diff.lower().replace("/", "\\").split("\\")[-1] in ("", "null.dds", "null.png")
+            has_op = bool(amat.alpha_tested or amat.blend_mode in (1, 2))
+            em_pkg = ensure_emissive_map(
+                "" if is_null_d else tx_diff,
+                rgb,
+                use_alpha_mask=has_op,
+                lift_dark_rgb=True,
+            )
+            lit_msg = MatMsg()
+            lit_msg.ParseFromString(orig_bytes)
+            lit_msg.materialType = "UberVehicleInteriorMaterial"
+            _set_res(lit_msg, "Base_EmissiveMap", em_pkg)
+            _set_var_float(lit_msg, "Base_HasEmissiveMap", 1.0)
+            _set_var_vec4(
+                lit_msg,
+                "Base_EmissiveColor",
+                rgb[0] / em_max,
+                rgb[1] / em_max,
+                rgb[2] / em_max,
+                1.0,
+            )
+            # Daylight-visible self-illumination without excessive bloom
+            lit_intensity = max(2.2, min(6.0, 1.5 + em_max * 0.45))
+            _set_var_float(lit_msg, "Base_EmissiveIntensity", lit_intensity)
+            lit_stem = sanitize_name(f"{orig_batch.lower()}_lit_{rq}_{gq}_{bq}", max_len=52)
+            lit_pkg = f"{car_root}\\materials\\{lit_stem}.material"
+            lit_batch = lit_stem.upper()
+            out.material_files[lit_pkg] = lit_msg.SerializeToString()
+            lit_clone_cache[ck] = (lit_batch, lit_pkg)
+            out.lit_mesh_mat_map[node_up] = (lit_batch, lit_pkg)
+
+    # Dedicated VehicleLight materials with FunctionMask1 & FunctionMask2 for AC1 exterior lights
+    # (headlights, DRL, tail lights, brake lights, reverse lights, indicators, rain/F1 lights!)
+    if exterior_light_meshes:
+        mask_tex_cache: Dict[Tuple[int, int, int], str] = {}
+
+        def _ensure_func_mask_tex(rgb: Tuple[int, int, int]) -> str:
+            key = (int(rgb[0]), int(rgb[1]), int(rgb[2]))
+            if key in mask_tex_cache:
+                return mask_tex_cache[key]
+            ct = make_solid_texture(
+                (key[0], key[1], key[2], 255),
+                size=16,
+                is_srgb=False,
+            )
+            stem = f"ext_light_mask_{key[0]}_{key[1]}_{key[2]}"
+            tp = _register_converted_tex(stem, ct)
+            mask_tex_cache[key] = tp
+            return tp
+
+        ext_light_cache: Dict[Tuple[int, Tuple[int, int, int], Tuple[int, int, int]], Tuple[str, str]] = {}
+        for node_up, (mat_idx, f1_rgb, f2_rgb, col_rgb, role_tag) in exterior_light_meshes.items():
+            if mat_idx not in out.mat_map or not (0 <= mat_idx < len(ac1_materials)):
+                continue
+            orig_batch, orig_mat_pkg, orig_cat = out.mat_map[mat_idx]
+            if orig_cat == "mirror":
+                continue
+            ck = (mat_idx, f1_rgb, f2_rgb)
+            if ck in ext_light_cache:
+                out.ext_light_mesh_mat_map[node_up] = ext_light_cache[ck]
+                continue
+
+            orig_bytes = out.material_files.get(orig_mat_pkg)
+            vlm = MatMsg()
+            if orig_bytes and orig_cat not in ("glass_ext", "glass_int"):
+                vlm.ParseFromString(orig_bytes)
+            else:
+                _set_res(vlm, "txDiffuse", r"editor\textures\default_material\albedo2.texture")
+                _set_res(vlm, "txRoughness", r"editor\textures\default_material\roughness2.texture")
+                _set_res(vlm, "RoughnessMap", r"editor\textures\default_material\roughness2.texture")
+                _set_var_float(vlm, "Base_HasBaseColorMap", 0.0)
+                _set_var_vec4(vlm, "Base_Basecolor", 0.35, 0.35, 0.35, 1.0)
+                _set_var_float(vlm, "Base_Roughness", 0.14)
+                _set_var_float(vlm, "Base_Metalness", 0.25)
+                _set_var_float(vlm, "Base_ClearCoat", 0.90)
+                _set_var_float(vlm, "Base_ClearCoatRoughness", 0.05)
+                _set_var_float(vlm, "Base_AmbientOcclusion", 0.90)
+                _set_var_float(vlm, "Base_Reflectance", 0.50)
+                _set_var_vec2(vlm, "Base_UVscale", 1.0, 1.0)
+
+            vlm.materialType = "VehicleLight"
+            vlm.baseMaterialPath = ""
+            vlm.blendMode = BLEND_OPAQUE
+            vlm.depthMode = 0
+            vlm.cullMode = CULL_FRONT
+
+            f1_tex = _ensure_func_mask_tex(f1_rgb)
+            f2_tex = _ensure_func_mask_tex(f2_rgb)
+            _set_res(vlm, "FunctionMask1", f1_tex)
+            _set_res(vlm, "FunctionMask2", f2_tex)
+            _set_var_float(vlm, "Global_AmbientOcclusionLevel", 1.0)
+            _set_var_float(vlm, "Base_HasEmissiveMap", 0.0)
+            _set_var_float(vlm, "Base_EmissiveIntensity", 0.0)
+
+            # Standard Kunos VehicleLight color channels (customized with AC1 lights.ini tint when relevant)
+            cr, cg, cb = col_rgb
+            front_col = (cr, cg, cb) if (f1_rgb[1] > 0 or f1_rgb[2] > 0 or f2_rgb[2] > 0) and "head" in role_tag or "low" in role_tag or "high" in role_tag or "drl" in role_tag else (1.0, 0.98, 0.94)
+            rear_col = (cr, cg, cb) if ("rear" in role_tag or "brake" in role_tag or "rain" in role_tag) else (1.0, 0.02, 0.01)
+            ind_col = (cr, cg, cb) if "ind" in role_tag else (1.0, 0.305, 0.0)
+
+            _set_var_vec4(vlm, "DaylightColor", front_col[0], front_col[1], front_col[2], 0.0)
+            _set_var_vec4(vlm, "LowBeamColor", front_col[0], front_col[1], front_col[2], 0.0)
+            _set_var_vec4(vlm, "HighBeamColor", front_col[0], front_col[1], front_col[2], 0.0)
+            _set_var_vec4(vlm, "RearLightColor", rear_col[0], rear_col[1], rear_col[2], 0.0)
+            _set_var_vec4(vlm, "BrakeLightColor", rear_col[0], rear_col[1], rear_col[2], 0.0)
+            _set_var_vec4(vlm, "RainFogLightColor", rear_col[0], rear_col[1], rear_col[2], 0.0)
+            _set_var_vec4(vlm, "ReverseLightColor", 1.0, 1.0, 1.0, 0.0)
+            _set_var_vec4(vlm, "FrontIndicatorColor", ind_col[0], ind_col[1], ind_col[2], 0.0)
+            _set_var_vec4(vlm, "RearIndicatorColor", ind_col[0], ind_col[1], ind_col[2], 0.0)
+            _set_var_vec4(vlm, "LFSpecialLightColor", front_col[0], front_col[1], front_col[2], 0.0)
+            _set_var_vec4(vlm, "RFSpecialLightColor", front_col[0], front_col[1], front_col[2], 0.0)
+            _set_var_vec4(vlm, "LRSpecialLightColor", rear_col[0], rear_col[1], rear_col[2], 0.0)
+            _set_var_vec4(vlm, "RRSpecialLightColor", rear_col[0], rear_col[1], rear_col[2], 0.0)
+
+            vl_stem = sanitize_name(f"ext_lights_{role_tag}_{mat_idx}", max_len=48)
+            vl_pkg = f"{car_root}\\materials\\{vl_stem}.material"
+            vl_batch = vl_stem.upper()
+            out.material_files[vl_pkg] = vlm.SerializeToString()
+            ext_light_cache[ck] = (vl_batch, vl_pkg)
+            out.ext_light_mesh_mat_map[node_up] = (vl_batch, vl_pkg)
+            if vl_batch not in out.light_batch_names:
+                out.light_batch_names.append(vl_batch)
+
     # Dedicated Coherent UI digital display material inheriting Kunos INT_DISPLAY.material
+    # (Use UPPERCASE `INT_DISPLAY.material` matching all 69 official Kunos cars & working mods!)
     if emit_display_material:
-        disp_mat_pkg = f"{car_root}\\materials\\int_display.material"
+        disp_mat_pkg = f"{car_root}\\materials\\INT_DISPLAY.material"
         out.material_files[disp_mat_pkg] = _build_official_display_material(MatMsg)
         out.primary_display_mat_path = disp_mat_pkg
 

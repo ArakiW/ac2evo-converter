@@ -42,9 +42,9 @@ python -m ac2evo open-sdk
 ## 转换覆盖内容
 
 - **官方封装与协议**：直接从本机已安装的 `AssettoCorsaEVOEditor.exe` 提取官方 Protobuf 协议，按官方规范生成 `.moddedcarcontent`、`.actor`、`.scene`、`.carfinalstate`、`.mechanicalcarpreset`、`.visualcarpreset`、`.cardesign`、`.design`、`.compatiblerim`、`.rimmesh`、`.compatibletyres`、配套 `.json`（`CarItem`），并以官方 64 MiB 排序哈希表 + 1 MiB 对齐 + 原始 `.texturemips` 规范打包为 `.kspkg`。
-- **3D 几何与骨骼**：自动分离外观（`<car>_exterior.mesh`）、内饰与方向盘骨骼（`<car>_interior.mesh` + `STEER_BASE`）、左右轮毂（`<car>_rim_lf/rf.mesh`）、碰撞体（`<car>_collider.mesh`），支持多级 LOD 与自动轮组分离防重影。
-- **材质与 64KB 分块贴图**：自动映射 `UberVehicleMaterial` / `UberVehicleInteriorMaterial` / `VehicleGlass` / `MIRROR.material`；DDS BC1/BC3/BC4/BC5 无损直通 64KB 线性分块 `.texturemips`；自动将 AC1 `txMaps` 拆分为 Roughness / Metalness PBR 贴图，并融合选中涂装的贴图覆盖。
-- **物理与共享官方资产**：直接换算 `CarData.car`、扭矩曲线（`CurveDataEx`）、涡轮（`.turbo`）、驱动形式（RWD/FWD/AWD）、变速箱齿比、离合器、刹车、悬架几何（DWB / Strut）、绞牙避震、气动翼片与 AI 曲线；按轮胎尺寸自动匹配 `content.kspkg` 内官方共享 `.tyre` + `.tyremesh`，按引擎特征自动匹配官方 FMOD `.bank` 声浪。
+- **3D 几何、同轴轮毂与骨骼**：自动分离外观（`<car>_exterior.mesh`）、内饰与方向盘骨骼（`<car>_interior.mesh` + `STEER_BASE`）、四轮同轴对齐轮毂（消除 KN5 静态倾角与 `blurred_objects.ini` 残影重影）、碰撞体（`<car>_collider.mesh`），并生成 201 帧解析 IK 车手双手转向动画。
+- **完整车灯系统与材质贴图**：解析 `lights.ini` 生成官方 `VehicleLight` 材质、`FunctionMask1`/`FunctionMask2` 贴图、`CarLightingSystemData` 多级灯光逻辑与 3D 物理光源；自动映射 `UberVehicleMaterial` / `UberVehicleInteriorMaterial` / `VehicleGlass` / `MIRROR.material` / `INT_DISPLAY.material`（Coherent UI 遥测数显）；DDS 无损直通 64KB 分块 `.texturemips` 并保留 Alpha 透明通道与仪表自发光。
+- **原生 AC1 FMOD 声浪与物理资产**：通过 AC EVO 原生 `fmod.dll` 解码 AC1 `sfx/*.bank` 并重采样编译为符合 FMOD 2.03 规范的原生引擎声浪 `.bank`（回退 81 套官方声浪）；换算 `CarData.car`、扭矩/涡轮/混动 ERS/DRS/变速箱/悬架/气动与 AI 曲线，匹配 351 款官方共享轮胎。
 
 ## 注意事项
 

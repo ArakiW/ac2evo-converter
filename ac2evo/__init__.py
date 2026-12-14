@@ -1,3 +1,3 @@
 """ac2evo — Assetto Corsa 1 to Assetto Corsa EVO Official-Pipeline One-Click Mod Converter."""
 
-__version__ = "0.1.0"
+__version__ = "0.11.0"

@@ -595,6 +595,101 @@ def extract_alpha_mask_texture(
     return image_to_evo_texture(out_img, is_srgb=True, max_dim=max_dim, generate_mips=True, source_name=source_name)
 
 
+def extract_opacity_mask_texture(
+    raw_bytes: bytes,
+    max_dim: int = 1024,
+    source_name: str = "",
+) -> Optional[ConvertedTexture]:
+    """Extract the ALPHA channel of an AC1 RGBA texture into a single-channel-compatible grayscale
+    linear texture (R=G=B=alpha, A=255) for AC EVO `Base_OpacityMap`.
+
+    Official Kunos `*_AT.texture` maps are BC4UNorm (read from `.r`, NOT `.a`). Passing an RGB
+    albedo texture directly into `Base_OpacityMap` makes black dial backgrounds transparent and
+    transparent light-colored margins opaque. Returns `None` when the source has no transparency.
+    """
+    try:
+        img = _open_image_fast(raw_bytes, target_max_dim=max_dim).convert("RGBA")
+        arr = np.asarray(img, dtype=np.uint8)
+        alpha = arr[:, :, 3]
+        if int(alpha.min()) >= 250:
+            return None
+        mask = np.stack([alpha, alpha, alpha, np.full_like(alpha, 255)], axis=-1)
+        out_img = Image.fromarray(mask, mode="RGBA")
+    except Exception:
+        return None
+    return image_to_evo_texture(out_img, is_srgb=False, max_dim=max_dim, generate_mips=True, source_name=source_name)
+
+
+def make_emissive_texture(
+    raw_bytes: Optional[bytes],
+    emissive_rgb: Tuple[float, float, float],
+    max_dim: int = 1024,
+    use_alpha_mask: bool = False,
+    lift_dark_rgb: bool = False,
+    source_name: str = "",
+) -> ConvertedTexture:
+    """Build an sRGB `Base_EmissiveMap` texture matching Kunos `*_E.texture` conventions.
+
+    `UberVehicleInteriorMaterial` drives self-illumination via `Base_HasEmissiveMap=1` +
+    `Base_EmissiveMap` * `Base_EmissiveIntensity`.
+    """
+    r, g, b = float(emissive_rgb[0]), float(emissive_rgb[1]), float(emissive_rgb[2])
+    peak = max(r, g, b, 1e-4)
+    tint = np.array([max(0.0, r / peak), max(0.0, g / peak), max(0.0, b / peak)], dtype=np.float32)
+
+    if raw_bytes is None:
+        rgba = (
+            int(round(min(1.0, tint[0]) * 255.0)),
+            int(round(min(1.0, tint[1]) * 255.0)),
+            int(round(min(1.0, tint[2]) * 255.0)),
+            255,
+        )
+        return make_solid_texture(rgba, is_srgb=True, size=16)
+
+    try:
+        img = _open_image_fast(raw_bytes, target_max_dim=max_dim).convert("RGBA")
+        arr = np.asarray(img, dtype=np.float32) / 255.0
+    except Exception:
+        rgba = (
+            int(round(min(1.0, tint[0]) * 255.0)),
+            int(round(min(1.0, tint[1]) * 255.0)),
+            int(round(min(1.0, tint[2]) * 255.0)),
+            255,
+        )
+        return make_solid_texture(rgba, is_srgb=True, size=16)
+
+    rgb = arr[:, :, :3]
+    alpha = arr[:, :, 3:4]
+    has_real_alpha = float(alpha.min()) < 0.96
+
+    if lift_dark_rgb:
+        # AC1 lights.ini turns on backlit dial ticks & needles whose diffuse albedo can be medium/dark grey
+        base_lum = np.maximum(rgb, 0.72)
+        out_rgb = base_lum * tint[None, None, :]
+        if use_alpha_mask and has_real_alpha:
+            out_rgb = out_rgb * alpha
+    else:
+        # Preserve black screen backgrounds (e.g. INT_LCD.dds) while keeping bright glyphs/graphics glowing
+        if float(rgb.max()) < 0.15:
+            out_rgb = np.ones_like(rgb) * tint[None, None, :]
+        else:
+            out_rgb = rgb * tint[None, None, :]
+        if use_alpha_mask and has_real_alpha:
+            out_rgb = out_rgb * alpha
+
+    out_u8 = np.concatenate(
+        [np.clip(out_rgb * 255.0, 0.0, 255.0), np.full((arr.shape[0], arr.shape[1], 1), 255.0, dtype=np.float32)],
+        axis=-1,
+    ).astype(np.uint8)
+    return image_to_evo_texture(
+        Image.fromarray(out_u8, mode="RGBA"),
+        is_srgb=True,
+        max_dim=max_dim,
+        generate_mips=True,
+        source_name=source_name,
+    )
+
+
 def split_ac1_txmaps(raw_bytes: bytes, max_dim: int = 1024) -> Tuple[ConvertedTexture, ConvertedTexture]:
     """Split an AC1 txMaps texture (R=Specular, G=Gloss/Shininess, B=Reflection) into
     (roughness_texture, metalness_texture) in AC EVO PBR space."""

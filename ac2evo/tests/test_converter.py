@@ -479,8 +479,14 @@ class TestAc2EvoCore(unittest.TestCase):
                 self.assertEqual(cd.ai_setup, cd.stock_setup)
                 self.assertEqual(cd.wet_setup, cd.stock_setup)
 
-                # 9. EVERY emitted FMOD event must exist in official content.kspkg .actor files!
-                invalid_events = [ev.event for ev in actor.car.audio_events if ev.event not in official_fmod_events]
+                # 9. EVERY emitted FMOD event must exist in official content.kspkg .actor files,
+                #    OR be a registered master_bank.strings.bank event backed by a custom native .bank in r_mod!
+                invalid_events = [
+                    ev.event
+                    for ev in actor.car.audio_events
+                    if ev.event not in official_fmod_events
+                    and not (ev.event.startswith("event:/evo_cars/") and r_mod.has(ev.bank))
+                ]
                 self.assertEqual(invalid_events, [], f"{cname}: invalid FMOD events: {invalid_events}")
 
     def test_driver_ik_fk_matches_official_rig(self):
@@ -607,6 +613,7 @@ class TestAc2EvoCore(unittest.TestCase):
             "srp_honda_s2000_legendary",
             "wrc_ford_fiesta_2017",
             "a3dr_ferrari_512tr_s1",
+            "ks_pagani_huayra_bc",
             "ks_mclaren_p1",
             "ks_porsche_919_hybrid_2016",
             "acfl_f1_2024_ferrari",
@@ -690,15 +697,56 @@ class TestAc2EvoCore(unittest.TestCase):
                     self.assertEqual(len(actor.car.displays), 1)
 
                 elif cname == "wrc_ford_fiesta_2017":
-                    # Digital display UV normalization verified inside [0..1, 0..1]
+                    # Digital display UV normalization verified inside [0..1, 0..1], uppercase INT_DISPLAY.material,
+                    # and Coherent UI eDisplayPages + opacity guard + brake_bias*100 fix!
                     self.assertEqual(len(actor.car.displays), 1)
+                    self.assertTrue(actor.car.displays[0].material.endswith("INT_DISPLAY.material"))
                     self.assertIn("INT_DISPLAY", int_batch_names)
+                    self.assertNotIn("FIESTA17_SPEEDBKG", ext_batch_names)
                     uv_arr = np.array(int_mesh.lods[0].texcoords, dtype=np.float32).reshape(-1, 2)
                     idx_arr = np.array(int_mesh.lods[0].indices, dtype=np.uint32)
                     dbt = next(b for b in int_mesh.lods[0].batches if b.name == "INT_DISPLAY")
                     duv = uv_arr[np.unique(idx_arr[dbt.startIndex:dbt.startIndex + dbt.indexCount])]
                     self.assertGreaterEqual(float(duv.min()), -0.01)
                     self.assertLessEqual(float(duv.max()), 1.01)
+                    js_txt = r_mod.read_bytes(f"{root}\\displays\\display.js").decode("utf-8", errors="ignore")
+                    css_txt = r_mod.read_bytes(f"{root}\\displays\\display.css").decode("utf-8", errors="ignore")
+                    self.assertIn("eDisplayPages", js_txt)
+                    self.assertIn("opacity: 1 !important", css_txt)
+                    self.assertIn("el.brake_bias * 100.0", js_txt)
+
+                elif cname == "ks_pagani_huayra_bc":
+                    # All 6 analog needles bound (including PLACE_HOLDER oil pressure & oil temp), stop_at_min/max=False
+                    for bn in ("ARROW_RPM", "ARROW_SPEED", "ARROW_FUEL", "ARROW_WATER", "ARROW_OIL_PRESSURE", "ARROW_OIL_TEMP"):
+                        self.assertIn(bn, int_bone_names, f"Pagani missing needle bone {bn}")
+                    self.assertEqual(len(analog.rpm), 1)
+                    self.assertEqual(len(analog.speed_kmh), 1)
+                    self.assertEqual(len(analog.fuel_liters), 1)
+                    self.assertEqual(len(analog.water_temperature_c), 1)
+                    self.assertEqual(len(analog.oil_pressure_bar), 1)
+                    self.assertEqual(len(analog.oil_temperature_c), 1)
+                    self.assertFalse(analog.rpm[0].stop_at_min)
+                    self.assertFalse(analog.rpm[0].stop_at_max)
+                    # Alpha opacity mask extracted into *_op.texture (NOT RGB int_decals.texture!)
+                    dec_mat = MaterialData()
+                    dec_mat.ParseFromString(r_mod.read_bytes(f"{root}\\materials\\int_decal.material"))
+                    self.assertAlmostEqual(dec_mat.variables["Base_HasOpacityMap"].asFloat, 1.0, places=3)
+                    self.assertIn("_op.texture", dec_mat.resources["Base_OpacityMap"].texture.lower())
+                    # Dedicated lights.ini glowing material cloned for needles & backlit dials with Base_HasEmissiveMap=1
+                    lit_batches = [b for b in int_mesh.lods[0].batches if "_LIT_" in b.name]
+                    self.assertGreaterEqual(len(lit_batches), 2, "Pagani must clone glowing materials for lights.ini needles & dials")
+                    for lb in lit_batches:
+                        lm = MaterialData(); lm.ParseFromString(r_mod.read_bytes(lb.material))
+                        self.assertAlmostEqual(lm.variables["Base_HasEmissiveMap"].asFloat, 1.0, places=3)
+                        self.assertGreater(lm.variables["Base_EmissiveIntensity"].asFloat, 1.5)
+                        self.assertTrue(bool(lm.resources["Base_EmissiveMap"].texture))
+                    # Multi-screen SUB14 split cleanly: INT_DISPLAY = 2 tris (cluster LCD, 512x512) + INT_LCD kept for center console!
+                    self.assertEqual(len(actor.car.displays), 1)
+                    self.assertEqual(actor.car.displays[0].width, 512)
+                    self.assertEqual(actor.car.displays[0].height, 512)
+                    dbt = next(b for b in int_mesh.lods[0].batches if b.name == "INT_DISPLAY")
+                    self.assertEqual(dbt.indexCount // 3, 2)
+                    self.assertIn("INT_LCD", int_batch_names)
 
                 elif cname == "a3dr_ferrari_512tr_s1":
                     # Vintage analog gauges preserved & bound!
@@ -750,8 +798,163 @@ class TestAc2EvoCore(unittest.TestCase):
                     self.assertGreaterEqual(len(cd.drs.wing_connections), 1)
                     self.assertLessEqual(cd.drs.wing_connections[0].effect, 1.0)
                     self.assertEqual(len(actor.car.displays), 1)
+                    self.assertTrue(actor.car.displays[0].material.endswith("INT_DISPLAY.material"))
+                    self.assertNotIn("DRSON", int_batch_names)
+                    self.assertNotIn("AVANCE", int_batch_names)
                     css_txt = r_mod.read_bytes(f"{root}\\displays\\display.css").decode("utf-8", errors="ignore")
                     self.assertNotIn("Consolas", css_txt)
+
+    def test_wheel_axis_alignment_and_zero_blur_ghosting(self):
+        """Verify baked KN5 wheel camber tilt is removed, YZ spin axis is concentric, and blur rims never double-draw."""
+        import math
+        import numpy as np
+        from ac2evo.mesh_converter import _make_wheel_align_inv
+
+        # Pure math check: 3.8 deg camber tilt maps exactly to world +X (1, 0, 0) with det=+1
+        ang = math.radians(3.8)
+        tilted = np.eye(4, dtype=np.float32)
+        tilted[0, 0], tilted[0, 1] = math.cos(ang), math.sin(ang)
+        tilted[1, 0], tilted[1, 1] = -math.sin(ang), math.cos(ang)
+        tilted[3, :3] = [0.83, 0.39, 1.95]
+        inv_m = _make_wheel_align_inv(tilted)
+        self.assertAlmostEqual(float(np.linalg.det(inv_m[:3, :3])), 1.0, places=5)
+        aligned_x = tilted[0, :3] @ inv_m[:3, :3]
+        self.assertAlmostEqual(float(aligned_x[0]), 1.0, places=5)
+        self.assertAlmostEqual(float(aligned_x[1]), 0.0, places=5)
+        self.assertAlmostEqual(float(aligned_x[2]), 0.0, places=5)
+        aligned_orig = tilted[3, :3] @ inv_m[:3, :3] + inv_m[3, :3]
+        self.assertLess(float(np.linalg.norm(aligned_orig)), 1e-5)
+
+        env = detect_environment()
+        if not (env.ac1_cars_dir and (env.sdk_editor_exe or env.evo_game_exe)):
+            self.skipTest("AC1 & AC EVO installations required")
+        get_message_class("MeshData", env.sdk_editor_exe or env.evo_game_exe)
+        catalog = OfficialAssetCatalog(env)
+        MeshData = get_message_class("MeshData")
+        for cname in ("ks_pagani_huayra_bc", "acfl_f1_2024_redbull"):
+            src = env.ac1_cars_dir / cname
+            if not src.is_dir():
+                continue
+            with tempfile.TemporaryDirectory() as td:
+                res = convert_ac1_car_to_evo(
+                    src,
+                    options=ConvertOptions(install_to_mods=False, output_dir=Path(td), max_texture_size=512, max_lods=1, audio_mode="official"),
+                    env=env,
+                    catalog=catalog,
+                )
+                r_mod = KsPkgReader(res.kspkg_path)
+                root = f"content\\cars\\{res.car_id}"
+                rim_m = MeshData(); rim_m.ParseFromString(r_mod.read_bytes(f"{root}\\meshes\\{res.car_id}_rim_lf.mesh"))
+                pts = np.array(rim_m.lods[0].positions, dtype=np.float32).reshape(-1, 3)
+                r = np.sqrt(pts[:, 1] ** 2 + pts[:, 2] ** 2)
+                outer = pts[r >= float(r.max()) * 0.65]
+                cy = 0.5 * float(outer[:, 1].min() + outer[:, 1].max())
+                cz = 0.5 * float(outer[:, 2].min() + outer[:, 2].max())
+                self.assertLess(math.hypot(cy, cz), 0.0005, f"{cname}: rim_lf spin axis off-center ({cy:.4f}, {cz:.4f})")
+
+                blur_m = MeshData(); blur_m.ParseFromString(r_mod.read_bytes(f"{root}\\meshes\\{res.car_id}_rim_blur_lf.mesh"))
+                bb = {b.name: b.indexCount // 3 for b in blur_m.lods[0].batches}
+                self.assertIn("EXT_RIM_BLUR_STATIC", bb)
+                self.assertIn("EXT_RIM_BLUR", bb)
+                self.assertLessEqual(bb["EXT_RIM_BLUR_STATIC"], 1, f"{cname}: blur rim must not duplicate static wheel geometry")
+                self.assertLessEqual(bb["EXT_RIM_BLUR"], 1)
+
+    def test_car_lighting_module_and_native_audio(self):
+        """Verify official VehicleLight materials, CarLightingSystemData, 3D lights, and native AC1 FMOD 2.03 bank."""
+        env = detect_environment()
+        if not (env.ac1_cars_dir and (env.sdk_editor_exe or env.evo_game_exe)):
+            self.skipTest("AC1 & AC EVO installations required")
+        get_message_class("ActorData", env.sdk_editor_exe or env.evo_game_exe)
+        catalog = OfficialAssetCatalog(env)
+        ActorData = get_message_class("ActorData")
+        LightSys = get_message_class("CarLightingSystemData")
+        MaterialData = get_message_class("MaterialData")
+
+        for cname in ("ks_pagani_huayra_bc", "acfl_f1_2024_redbull"):
+            src = env.ac1_cars_dir / cname
+            if not src.is_dir():
+                continue
+            with tempfile.TemporaryDirectory() as td:
+                res = convert_ac1_car_to_evo(
+                    src,
+                    options=ConvertOptions(install_to_mods=False, output_dir=Path(td), max_texture_size=512, max_lods=1, audio_mode="native"),
+                    env=env,
+                    catalog=catalog,
+                )
+                r_mod = KsPkgReader(res.kspkg_path)
+                root = f"content\\cars\\{res.car_id}"
+
+                actor = ActorData(); actor.ParseFromString(r_mod.read_bytes(f"{root}\\{res.car_id}.actor"))
+                ls = LightSys(); ls.ParseFromString(r_mod.read_bytes(f"{root}\\instruments\\{res.car_id}.carlightingsystem"))
+
+                # 1. Full CarLightingSystemData + physical 3D lights
+                self.assertEqual(len(ls.main_lights), 3)
+                self.assertGreaterEqual(len(ls.shared_main_lights.shared_lights), 2)
+                self.assertEqual(len(ls.intensity_filters), 19)
+                self.assertGreaterEqual(len(ls.blinkers), 4)
+                self.assertGreaterEqual(len(actor.car.lights), 4)
+                for li in actor.car.lights[:4]:
+                    self.assertGreaterEqual(len(li.light_functions), 2)
+
+                # 2. VehicleLight materials with FunctionMask1 & FunctionMask2 for lights.ini exterior meshes
+                vl_mats = []
+                for ent in r_mod.list_entries():
+                    if not ent.is_dir and ent.path.lower().endswith(".material"):
+                        mm = MaterialData(); mm.ParseFromString(r_mod.read_bytes(ent.path))
+                        if mm.materialType == "VehicleLight":
+                            vl_mats.append((ent.path, mm))
+                            self.assertTrue(bool(mm.resources["FunctionMask1"].texture))
+                            self.assertTrue(bool(mm.resources["FunctionMask2"].texture))
+                if cname == "ks_pagani_huayra_bc":
+                    self.assertGreaterEqual(len(vl_mats), 2, "Pagani should emit VehicleLight materials from lights.ini")
+                    self.assertGreaterEqual(len(actor.car.lights_batches.batch_names), 2)
+
+                # 3. Native AC1 FMOD 2.03 bank packed & wired via official unused master_bank.strings.bank event slot!
+                bank_pkg = f"{root}\\sfx\\{res.car_id}.bank"
+                self.assertTrue(r_mod.has(bank_pkg), f"{cname}: expected native AC1 .bank packed at {bank_pkg}")
+                bank_raw = r_mod.read_bytes(bank_pkg)
+                self.assertEqual(bank_raw[:4], b"RIFF")
+                self.assertEqual(bank_raw[8:12], b"FEV ")
+                self.assertIn(b"FSB5", bank_raw)
+                eng_evs = [ev for ev in actor.car.audio_events if ev.bank == bank_pkg]
+                self.assertEqual(len(eng_evs), 2, f"{cname}: expected both EngineInt & EngineExt bound to native bank")
+                for ev in eng_evs:
+                    self.assertTrue(ev.event.startswith("event:/evo_cars/"), f"Bad event path: {ev.event}")
+
+                # Verify master_bank.strings.bank resolves BOTH event paths (AudioManager::hasEvent == True!)
+                # AND zero-PEFX high-rev bank loads & plays cleanly by event path inside AC EVO's real fmodstudio.dll!
+                if env.evo_dir and (env.evo_dir / "fmodstudio.dll").is_file():
+                    import ctypes
+                    from ac2evo.audio_converter import _get_fmod_runtime
+
+                    rt = _get_fmod_runtime(env.evo_dir)
+                    kr_evo = KsPkgReader(env.evo_dir / "content.kspkg")
+                    rt.ensure_master_strings_loaded(kr_evo)
+                    for ev in eng_evs:
+                        self.assertIsNotNone(
+                            rt.lookup_event_guid(ev.event, kr_evo),
+                            f"{cname}: {ev.event} not registered in master_bank.strings.bank!",
+                        )
+                    if cname == "acfl_f1_2024_redbull":
+                        bp_disk = Path(td) / f"{res.car_id}.bank"
+                        bp_disk.write_bytes(bank_raw)
+                        bk = ctypes.c_void_p()
+                        load_fn = rt.studio_dll.FMOD_Studio_System_LoadBankFile
+                        load_fn.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+                        load_fn.restype = ctypes.c_int
+                        rc = load_fn(rt.studio_sys, str(bp_disk).encode("utf-8"), 0, ctypes.byref(bk))
+                        self.assertEqual(rc, 0, f"FMOD 2.03 LoadBankFile failed for {cname}: rc={rc}")
+                        get_ev = rt.studio_dll.FMOD_Studio_System_GetEvent
+                        get_ev.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+                        get_ev.restype = ctypes.c_int
+                        for ev in eng_evs:
+                            ed = ctypes.c_void_p()
+                            self.assertEqual(get_ev(rt.studio_sys, ev.event.encode("utf-8"), ctypes.byref(ed)), 0)
+                            inst = ctypes.c_void_p()
+                            self.assertEqual(rt.studio_dll.FMOD_Studio_EventDescription_CreateInstance(ed, ctypes.byref(inst)), 0)
+                            self.assertEqual(rt.studio_dll.FMOD_Studio_EventInstance_Start(inst), 0)
+                            rt.studio_dll.FMOD_Studio_EventInstance_Release(inst)
+                        rt.studio_dll.FMOD_Studio_Bank_Unload(bk)
 
 
 if __name__ == "__main__":

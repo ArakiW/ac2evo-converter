@@ -33,7 +33,7 @@ ACCENT_AMBER = "#F59E0B"
 class Ac2EvoApp:
     def __init__(self, root: tk.Tk, initial_sources: Optional[List[Path]] = None) -> None:
         self.root = root
-        self.root.title("ac2evo — Assetto Corsa → Assetto Corsa EVO 一键 Mod 转换器（官方管线）")
+        self.root.title("ac2evo v0.11.0 — Assetto Corsa → Assetto Corsa EVO 一键 Mod 转换器（官方管线）")
         self.root.geometry("1080x720")
         self.root.minsize(920, 620)
         self.root.configure(bg=BG_ROOT)
@@ -243,7 +243,7 @@ class Ac2EvoApp:
         self.skin_combo.grid(row=0, column=1, sticky=tk.EW, pady=4, padx=(0, 14))
 
         ttk.Label(grid, text="引擎声浪:", style="Card.TLabel").grid(row=0, column=2, sticky=tk.W, pady=4, padx=(0, 8))
-        self.audio_var = tk.StringVar(value="(自动匹配官方声浪)")
+        self.audio_var = tk.StringVar(value="(自动移植 AC1 原生声浪 · 推荐)")
         self.audio_combo = ttk.Combobox(grid, textvariable=self.audio_var, state="readonly", style="Dark.TCombobox")
         self.audio_combo.grid(row=0, column=3, sticky=tk.EW, pady=4)
 
@@ -357,7 +357,10 @@ class Ac2EvoApp:
                 get_descriptor_pool(env.sdk_editor_exe or env.evo_game_exe)
                 cat = OfficialAssetCatalog(env)
                 self.catalog = cat
-                audio_opts = ["(自动匹配官方声浪)"] + [f"{p.label} [{p.car_id}]" for p in cat.audio_presets]
+                audio_opts = [
+                    "(自动移植 AC1 原生声浪 · 推荐)",
+                    "(仅匹配 81 套官方声浪)",
+                ] + [f"{p.label} [{p.car_id}]" for p in cat.audio_presets]
                 self.root.after(0, lambda: self.audio_combo.configure(values=audio_opts))
                 self._log(
                     f"就绪！已载入官方协议、{len(cat.tyres)} 款官方共享轮胎、{len(cat.audio_presets)} 套官方引擎声浪。",
@@ -468,14 +471,19 @@ class Ac2EvoApp:
 
         audio_val = self.audio_var.get()
         audio_override = None
+        audio_mode = "native"
         if "[" in audio_val and audio_val.endswith("]"):
             audio_override = audio_val.rsplit("[", 1)[1][:-1]
+            audio_mode = "official"
+        elif "官方声浪" in audio_val:
+            audio_mode = "official"
 
         max_tex = int(self.tex_var.get().split()[0])
         tyre_mode = self.tyre_var.get().split()[0]
 
         opts = ConvertOptions(
             skin_name=skin_name,
+            audio_mode=audio_mode,
             audio_override_car_id=audio_override,
             tyre_mesh_mode=tyre_mode,
             max_texture_size=max_tex,

@@ -8,7 +8,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-VERSION = "0.10.0"
+VERSION = "0.11.0"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ICO_PATH = REPO_ROOT / "ac2evo" / "assets" / "ac2evo.ico"
 ENTRY_SCRIPT = REPO_ROOT / "scripts" / "ac2evo_entry.py"
@@ -51,23 +51,29 @@ README_CN = f"""================================================================
 5. 启动 Assetto Corsa EVO 即可在选车界面看到并正常驾驶。
 
 【前置条件】
-- 本机已通过 Steam 安装 Assetto Corsa EVO（适配 0.10.0+，可选安装官方 SDK）。
+- 本机已通过 Steam 安装 Assetto Corsa EVO（适配 0.10.0+），并在 Steam「库 → 工具」免费安装官方 Assetto Corsa EVO SDK。
 - 如需读取 Steam 本地 AC1 车辆库，需已安装 Assetto Corsa 1；也可直接手动选择任意
   未加密的 AC1 车辆文件夹或 .zip 包。
+- 提示：转换结果非完美，仅供参考和方便移植，支持同步导出官方 SDK 工程以便手工精修。
 - 注意：使用 CSP 第三方加密锁定的 KN5 模组会自动识别并跳过。
 
 【已支持特性（v{VERSION}）】
-- 适配 AC EVO 0.10.0 官方 Protobuf Schema 与 280+ 公共轮胎 / 80+ 声浪库自动匹配
+- 适配 AC EVO 0.10.0 官方 Protobuf 协议，全量索引 351 款官方轮胎（含 F1/GT3 光头胎）与 81 套官方声浪
+- 轮胎旋转轴 3D 对齐与重影消除：自动消除 AC1 轮毂静态倾角旋转轴歪斜、外圈轮缘 YZ 质心归零并同步补偿轮毂骨骼、读取 blurred_objects.ini 彻底消除高速残影与金属覆盖轮胎重影
+- 完整车灯系统模块：解析 AC1 lights.ini，生成官方 VehicleLight 材质、FunctionMask1/2 通道贴图、CarLightingSystemData 多级灯光逻辑（日行/近光/远光/刹车/倒车/雾灯雨灯/转向灯/Pit限速闪烁）与 3D 物理光源发射器
+- AC1 原生声浪自动移植：通过 AC EVO 原生 fmod.dll 解码 AC1 车辆 sfx/*.bank 引擎声浪采样，按转速精准重采样并编译为符合 AC EVO 2.03 规范的原生 .bank（绑定官方未使用事件槽，无原声浪时自动回退至 81 套官方声浪）
+- 3D 轮毂贴合自动判定 + 轮毂偏距归零 + EXT_TYRE 防闪退
 - 方向盘真实转向柱倾角 + 车手双手 201 帧解析 IK 抓握与转向动画
-- 座舱机械指针仪表（转速/车速/涡轮压力/油量/水温等）自动绑定
-- 座舱数字屏幕 Coherent UI 实时遥测显示（挡位/车速/RPM灯带/胎压胎温/增压/ERS/DRS）
+- 机械指针仪表绑定（含油压/油温）+ 提取 Alpha 通道 OpacityMap 修复表盘遮挡 + lights.ini 指针/刻度自发光
+- 座舱数字屏幕 Coherent UI 实时遥测显示（修复 data-page 隐藏与双屏拆分，自动清理共面覆层，自适应宽屏/方屏布局）
 - 玻璃反射（EXT_WINDOWS / INT_WINDOWS）与车内/左/右三后视镜材质映射
-- 混动 KERS/ERS（含前桥电机与多模式切换）与全赛道自由漫游 DRS 物理转换
+- 混动 KERS/ERS（含前桥电机与档位门控）+ 倒档修复 + 全赛道自由漫游 DRS 物理转换
 - 1024×1024 选车缩略图等比无压扁展厅渐变合成
 
 【命令行高级模式（可选）】
   AC2EVO_Converter.exe doctor
   AC2EVO_Converter.exe convert "E:\\...\\cars\\ferrari_f40"
+  AC2EVO_Converter.exe convert "E:\\...\\cars\\ferrari_f40" --audio-mode official
 """
 
 

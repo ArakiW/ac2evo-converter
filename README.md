@@ -12,7 +12,7 @@
   &nbsp;|&nbsp;
   <a href="https://www.bilibili.com/video/BV1HcCmzFE8H/"><strong>Bilibili (中文演示 · BV1HcCmzFE8H)</strong></a>
   &nbsp;|&nbsp;
-  <a href="https://github.com/ArakiW/ac2evo-converter/releases"><strong>Download Portable EXE (v0.15.4)</strong></a>
+  <a href="https://github.com/ArakiW/ac2evo-converter/releases"><strong>Download Portable EXE (v0.15.5)</strong></a>
 </p>
 
 <p align="center">
@@ -53,7 +53,7 @@ Before running the converter, make sure you have installed via **Steam**:
 
 #### Option 1: Portable Windows EXE (Recommended — No Python Needed)
 
-1. Download the latest `AC2EVO_Converter_v0.15.4_win64.zip` from **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)**.
+1. Download the latest `AC2EVO_Converter_v0.15.5_win64.zip` from **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)**.
 2. **Extract the full archive** to any folder (keep `AC2EVO_Converter.exe` next to its `_internal` folder).
 3. Double-click `AC2EVO_Converter.exe` to launch **ac2evo Studio** — a **100% pure native Qt 6 + OpenGL 3.3 desktop application** (zero browser, zero Microsoft Edge, zero WebView2, zero local HTTP ports; pass `--legacy-tk` for classic Tkinter).
 4. Drag-and-drop AC1 car/track **folders**, `.zip` archives, or ready `.kspkg` / `.json` mods directly onto the window, or pick from your scanned local AC1 library.
@@ -96,9 +96,10 @@ python -m ac2evo convert ks_pagani_huayra_bc --workspace
 python scripts/build_release_package.py
 ```
 
-### ✨ Core Highlights (v0.15.4)
+### ✨ Core Highlights (v0.15.5)
 
-- **Parent-First Wheel/Brake Corner Resolution & 3D Spatial Guard (Hotfix in v0.15.4)**: Fixes `_match_corner_token()` to prioritize authoritative AC1 parent dummies (`WHEEL_LF/RF/LR/RR`, `SUSP_*`, `HUB_*`, `DISC_*`) before cloned child mesh names (e.g., `WHEEL_LR/_wheel_lf__009` on Toyota Alphard/Trumpchi M8 or `WHEEL_RR/RIM_RR/RIM_LR_MESH1` on Kunos Mazda 787B), adds a 3D spatial centroid fallback against all 4 wheel hubs (fixing 35/484 real AC1 cars), and bounds AC1 Showroom wheel recentering to `<= 0.15 m` so wheels never drift or orbit out of their wheel arches.
+- **Base-Game-Only Schema Fallback (New in v0.15.5)**: Gracefully handles missing editor-only `CarTestData` / `ListCarsResponse` messages when falling back to retail `AssettoCorsaEVO.exe` (fixes `"Couldn't find message CarTestData"` for users who haven't installed the optional Steam AC EVO SDK yet).
+- **Parent-First Wheel/Brake Corner Resolution & 3D Spatial Guard (v0.15.4)**: Fixes `_match_corner_token()` to prioritize authoritative AC1 parent dummies (`WHEEL_LF/RF/LR/RR`, `SUSP_*`, `HUB_*`, `DISC_*`) before cloned child mesh names (e.g., `WHEEL_LR/_wheel_lf__009` on Toyota Alphard/Trumpchi M8 or `WHEEL_RR/RIM_RR/RIM_LR_MESH1` on Kunos Mazda 787B), adds a 3D spatial centroid fallback against all 4 wheel hubs (fixing 35/484 real AC1 cars), and bounds AC1 Showroom wheel recentering to `<= 0.15 m` so wheels never drift or orbit out of their wheel arches.
 - **Straight-Alpha Texture Pipeline, Full AC1 Showroom Rendering & Kunos-Spec Light Covers (v0.15.3)**:
   - **Straight-Alpha RGB Preservation**: Replaces Pillow premultiplied RGBA resizing with channel-independent straight-alpha resampling across every texture mipmap and Showroom decode path — fixing AC1 `ksPerPixelMultiMap` liveries & light textures whose alpha channel is a detail mask (`A=0`, such as Audi R8 LMS EVO2 GT3's BC7 Scherer Sport PHX livery) from turning pitch black.
   - **True-to-Game AC1 `.kn5` Showroom Preview**: Adds `data.acd` fallback for `lights.ini` & `blurred_objects.ini`, skips UI `preview.jpg`/`livery.png` when resolving skin texture overrides, composites `useDetail + txDetail` paint/leather baking, skips `ksBrokenGlass` damage overlays, aligns cambered wheels, and binds real `lights.ini` illumination directly on unconverted AC1 cars.
@@ -154,7 +155,7 @@ python scripts/build_release_package.py
 
 #### 方式一：下载绿色免安装 EXE（推荐，无需 Python）
 
-1. 前往 **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)** 下载最新 `AC2EVO_Converter_v0.15.4_win64.zip`。
+1. 前往 **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)** 下载最新 `AC2EVO_Converter_v0.15.5_win64.zip`。
 2. **完整解压**到任意目录（保持 `AC2EVO_Converter.exe` 与同级 `_internal` 文件夹在一起）。
 3. 双击 `AC2EVO_Converter.exe` 启动 **100% 纯原生 Qt 6 + OpenGL 3.3 桌面客户端** `ac2evo Studio`（零浏览器、零微软 Edge、零 WebView2、零本地端口；如需旧版 Tkinter 界面，可带 `--legacy-tk` 参数运行）。
 4. 支持直接把 AC1 车辆/赛道**整个文件夹**、`.zip` 或成品 `.kspkg` / `.json` 拖进窗口安装或预选，也可在左侧本地库批量勾选一键转换。
@@ -197,9 +198,10 @@ python -m ac2evo convert ks_pagani_huayra_bc --workspace
 python scripts/build_release_package.py
 ```
 
-### ✨ 当前版本核心特性（v0.15.4）
+### ✨ 当前版本核心特性（v0.15.5）
 
-- **轮位/刹车盘片父节点优先识别 + 3D 空间轮心防呆校验（v0.15.4 紧急修复）**：修复 `_match_corner_token()` 在原作者复制轮毂/卡钳子节点命名冲突时（例如丰田埃尔法/传祺 M8 的 `WHEEL_LR/_wheel_lf__009`、Kunos 官方 787B 的 `WHEEL_RR/RIM_RR/RIM_LR_MESH1`）误把四轮合并到 `WHEEL_LF` 导致轮子公转飞出轮拱的问题；新增基于四轮 3D 质心的空间自动纠偏（一次性修复本地实测 484 辆 AC1 车中的 35 辆问题车），并为 AC1 展厅轮心归零补齐外圈采样与 `<= 0.15 m` 安全上限。
+- **纯游戏本体免 SDK 容错兼容（v0.15.5 新增）**：当未安装 Steam 官方 AC EVO SDK、回退读取 `AssettoCorsaEVO.exe` 协议时，自动兼容缺失的编辑器专用 `CarTestData` / `ListCarsResponse` 消息（彻底修复 `"Couldn't find message CarTestData"` 报错，仅安装游戏本体也能直接转换）。
+- **轮位/刹车盘片父节点优先识别 + 3D 空间轮心防呆校验（v0.15.4）**：修复 `_match_corner_token()` 在原作者复制轮毂/卡钳子节点命名冲突时（例如丰田埃尔法/传祺 M8 的 `WHEEL_LR/_wheel_lf__009`、Kunos 官方 787B 的 `WHEEL_RR/RIM_RR/RIM_LR_MESH1`）误把四轮合并到 `WHEEL_LF` 导致轮子公转飞出轮拱的问题；新增基于四轮 3D 质心的空间自动纠偏（一次性修复本地实测 484 辆 AC1 车中的 35 辆问题车），并为 AC1 展厅轮心归零补齐外圈采样与 `<= 0.15 m` 安全上限。
 - **AC1 展厅正确渲染、车灯壳恢复与悬挂/轮毂/刹车盘片精准对齐（v0.15.3）**：
   - **无预乘 Straight-Alpha 贴图管线**：修复 Pillow 缩放 RGBA 时自动用 `Alpha=0` 预乘抹黑 RGB 的问题（彻底修复奥迪 R8 LMS EVO2 GT3 等 BC7 涂装与车灯贴图变黑）。
   - **AC1 原车展厅渲染全面修复**：补齐 `data.acd` 回退读取 `lights.ini` / `blurred_objects.ini`、过滤皮肤目录 `preview.jpg`/`livery.png` 避免误盖、完整烘焙 `useDetail + txDetail` 车漆与真皮内饰、剔除 `ksBrokenGlass` 碎玻璃叠层、对齐倾角轮毂并绑定真实 `lights.ini` 车灯发光（Pagani、R34、R8、512TR、Countach 在 AC1 与 EVO 展厅中呈现 1:1 一致画质）。

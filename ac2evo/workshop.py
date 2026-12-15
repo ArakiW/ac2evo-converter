@@ -919,7 +919,6 @@ def clone_car_variant(
 
     get_message_class("CarData", env.sdk_editor_exe or env.evo_game_exe)
     ModContent = get_message_class("ModdedCarContentData")
-    ListCarsResponse = get_message_class("ListCarsResponse")
 
     kr = KsPkgReader(src_pkg)
     src_root = _find_car_root(kr, src_mod_id)
@@ -1011,10 +1010,21 @@ def clone_car_variant(
             jobj["cars"][0]["displayName"] = new_display_name
         dst_json.write_text(json.dumps(jobj, indent=2, ensure_ascii=False), encoding="utf-8")
     else:
-        lcr = ListCarsResponse()
-        ci = lcr.cars.add()
-        ci.name = f"{clean_id}_preset_mech_1_preset_visual_1"
-        ci.display_name = new_display_name
-        dst_json.write_text(json_format.MessageToJson(lcr, always_print_fields_with_no_presence=True), encoding="utf-8")
+        try:
+            ListCarsResponse = get_message_class("ListCarsResponse")
+            lcr = ListCarsResponse()
+            ci = lcr.cars.add()
+            ci.name = f"{clean_id}_preset_mech_1_preset_visual_1"
+            ci.display_name = new_display_name
+            dst_json.write_text(json_format.MessageToJson(lcr, always_print_fields_with_no_presence=True), encoding="utf-8")
+        except KeyError:
+            dst_json.write_text(
+                json.dumps(
+                    {"cars": [{"name": f"{clean_id}_preset_mech_1_preset_visual_1", "displayName": new_display_name, "performanceIndicator": 0.0, "property1": 0, "property2": 0, "property3": 0}]},
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
 
     return {"src_id": src_mod_id, "new_id": clean_id, "display_name": new_display_name, "kspkg_path": str(dst_pkg)}

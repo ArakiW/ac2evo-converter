@@ -713,7 +713,12 @@ def _build_instruments_and_tests(
 
     LedSys = get_message_class("CarLedSystemData")
     Backfire = get_message_class("CarExhaustBackFireData")
-    TestData = get_message_class("CarTestData")
+    try:
+        TestData = get_message_class("CarTestData")
+        test_bytes = TestData().SerializeToString()
+    except KeyError:
+        # Retail AssettoCorsaEVO.exe strips editor-only CarTestData; empty proto serializes to b""
+        test_bytes = b""
 
     files[f"{car_root}\\instruments\\{car_id}.carlightingsystem"] = build_car_lighting_system(
         lights_info=lights_info,
@@ -742,7 +747,7 @@ def _build_instruments_and_tests(
     bf.audio_backfire_type_2_probability = 70
     files[f"{car_root}\\instruments\\{car_id}.carexhaustbackfire"] = bf.SerializeToString()
 
-    files[f"{car_root}\\tests\\dynamictests.cartests"] = TestData().SerializeToString()
+    files[f"{car_root}\\tests\\dynamictests.cartests"] = test_bytes
     return files
 
 
@@ -1036,17 +1041,35 @@ def convert_ac1_car_to_evo(
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(raw)
 
-        # Build companion <car_id>.json (official ListCarsResponse JSON matching AssettoCorsaEVOEditor.exe export)
-        ListCarsResponse = get_message_class("ListCarsResponse")
-        lcr = ListCarsResponse()
-        ci = lcr.cars.add()
-        ci.name = f"{car_id}_preset_mech_1_preset_visual_1"
-        ci.display_name = display_name
-        ci.performance_indicator = phys.performance_index
-        ci.property_1 = p1
-        ci.property_2 = p2
-        ci.property_3 = p3
-        car_item_json = json_format.MessageToJson(lcr, always_print_fields_with_no_presence=True)
+        # Build companion <car_id>.json (official ListCarsResponse JSON; works even without SDK installed!)
+        try:
+            ListCarsResponse = get_message_class("ListCarsResponse")
+            lcr = ListCarsResponse()
+            ci = lcr.cars.add()
+            ci.name = f"{car_id}_preset_mech_1_preset_visual_1"
+            ci.display_name = display_name
+            ci.performance_indicator = phys.performance_index
+            ci.property_1 = p1
+            ci.property_2 = p2
+            ci.property_3 = p3
+            car_item_json = json_format.MessageToJson(lcr, always_print_fields_with_no_presence=True)
+        except KeyError:
+            car_item_json = json.dumps(
+                {
+                    "cars": [
+                        {
+                            "name": f"{car_id}_preset_mech_1_preset_visual_1",
+                            "displayName": display_name,
+                            "performanceIndicator": round(float(phys.performance_index), 3),
+                            "property1": int(p1),
+                            "property2": int(p2),
+                            "property3": int(p3),
+                        }
+                    ]
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
 
         # Determine destination directory
         if opts.output_dir is not None:

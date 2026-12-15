@@ -42,6 +42,7 @@ from .mesh_converter import (
     _find_node_world_matrix,
     _make_wheel_align_inv,
     _nearest_wheel_corner,
+    _resolve_spatial_corner,
     _split_mesh_by_wheel_corners,
     _split_strict_mesh_components,
     analyze_front_suspension_rig,
@@ -2181,9 +2182,13 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
         if grp == "skip":
             continue
 
-        # Wheel meshes transformed straight into tilt-aligned local wheel frame!
+        # Wheel meshes transformed straight into tilt-aligned local wheel frame (with 3D spatial corner guard!)
         if grp in ("rim_lf", "rim_rf", "rim_lr", "rim_rr"):
-            suf = grp[4:]
+            suf_u = grp[4:].upper()
+            if np.all(np.isfinite(m.world_matrix)) and len(m.positions) > 0:
+                w_pts_chk = m.positions @ m.world_matrix[:3, :3] + m.world_matrix[3, :3]
+                suf_u = _resolve_spatial_corner(w_pts_chk, suf_u, wheel_positions_up)
+            suf = suf_u.lower()
             tf_w = _transform_ac1_mesh(m, wheel_align_invs[suf])
             if tf_w is not None:
                 part_chunks[f"wheel_{suf}"].append((mid_i, *tf_w))
@@ -2265,6 +2270,12 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
                 part_chunks[pk_t].append((eff_mid, cp, cn, cuv, cidx))
             continue
 
+        # Spatial corner sanity check for explicit DISC_* / SUSP_* (catches artist copy-pasted corner names)
+        if len(bone) == 7 and bone.startswith(("DISC_", "SUSP_")):
+            pref_b, suf_b = bone[:5], bone[5:]
+            real_suf = _resolve_spatial_corner(pos, suf_b, wheel_positions_up)
+            bone = f"{pref_b}{real_suf}"
+
         # Spatial auto-corner discs / calipers, Shelby Cobra caliper guard, and BODY_IN_WHEEL extraction
         if bone in ("DISC_AUTO", "SUSP_AUTO"):
             b_prefix = "DISC" if bone == "DISC_AUTO" else "SUSP"
@@ -2329,15 +2340,23 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
 
         part_chunks[_bone_to_ac1_part(bone)].append((eff_mid, pos, nrm, uv, idx))
 
-    # Recenter each wheel's (Y, Z) cylindrical spin axis to exact (0, 0) & keep wheel_hubs/steer_hubs synced!
+    # Recenter each wheel's (Y, Z) cylindrical spin axis to exact (0, 0) using outer-rim vertices
+    # with strict <= 0.15 m safety guard (matches mesh_converter._recenter_wheel_lods_yz)!
     for suf in ("lf", "rf", "lr", "rr"):
         w_items = part_chunks[f"wheel_{suf}"]
         if not w_items:
             continue
         all_wp = np.concatenate([it[1] for it in w_items], axis=0)
-        cy = 0.5 * float(all_wp[:, 1].min() + all_wp[:, 1].max())
-        cz = 0.5 * float(all_wp[:, 2].min() + all_wp[:, 2].max())
-        if abs(cy) > 1e-4 or abs(cz) > 1e-4:
+        if len(all_wp) < 3:
+            continue
+        r_wp = np.sqrt(all_wp[:, 1] ** 2 + all_wp[:, 2] ** 2)
+        r_max = float(r_wp.max())
+        outer = all_wp[r_wp >= r_max * 0.65] if r_max > 0.05 else all_wp
+        if len(outer) < 12:
+            outer = all_wp
+        cy = 0.5 * float(outer[:, 1].min() + outer[:, 1].max())
+        cz = 0.5 * float(outer[:, 2].min() + outer[:, 2].max())
+        if 1e-4 < math.hypot(cy, cz) <= 0.15:
             shift = np.array([0.0, cy, cz], dtype=np.float32)
             part_chunks[f"wheel_{suf}"] = [(mi, p_w - shift, n_w, u_w, i_w) for mi, p_w, n_w, u_w, i_w in w_items]
             ox, oy, oz = wheel_hubs[suf]

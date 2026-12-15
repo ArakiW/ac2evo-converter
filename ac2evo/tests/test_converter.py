@@ -1548,6 +1548,39 @@ class TestAc2EvoCore(unittest.TestCase):
             has_baked = any(k == "ac1_baked" for k, _ in sc_ac1.texture_sources)
             self.assertTrue(has_baked, "AC1 Showroom must composite useDetail + txDetail via ac1_baked!")
 
+        # D1 (v0.15.4): Parent-first _match_corner_token + 3D spatial corner guard against cloned _wheel_lf_ submeshes!
+        from ac2evo.mesh_converter import _match_corner_token, _resolve_spatial_corner
+        self.assertEqual(
+            _match_corner_token(["FBX: A.FBX", "WHEEL_LR", "_WHEEL_LF__009", "_WHEEL_LF__010"], ("WHEEL", "RIM")),
+            "LR",
+        )
+        self.assertEqual(
+            _match_corner_token(["FBX: MAZDA_787B.FBX", "WHEEL_RR", "RIM_RR", "RIM_LR_MESH1"], ("WHEEL", "RIM")),
+            "RR",
+        )
+        self.assertEqual(
+            _match_corner_token(["FBX: RS3.FBX", "WHEEL_RF", "A_DISC_LF"], ("DISC", "DISK", "ROTOR", "WHEEL", "HUB", "SUSP")),
+            "RF",
+        )
+        self.assertEqual(
+            _match_corner_token(["SUSP_RF_SUB1_DUMMY", "SPRING_RF", "SUSP_LF_SUB005"], ("SUSP", "CALIPER", "HUB")),
+            "RF",
+        )
+        fake_wheels = {
+            "WHEEL_LF": (0.80, 0.35, 1.50),
+            "WHEEL_RF": (-0.80, 0.35, 1.50),
+            "WHEEL_LR": (0.80, 0.35, -1.40),
+            "WHEEL_RR": (-0.80, 0.35, -1.40),
+        }
+        pts_rr = np.array([[-0.80, 0.35, -1.40], [-0.78, 0.36, -1.38]], dtype=np.float32)
+        self.assertEqual(_resolve_spatial_corner(pts_rr, "LR", fake_wheels), "RR")
+        if (env.ac1_cars_dir / "ajyzh_toyota_alphard").is_dir():
+            sc_alp = build_ac1_car_showroom("ajyzh_toyota_alphard", env)
+            alp_parts = {m["part"] for m in sc_alp.manifest["meshes"]}
+            for wk in ("wheel_lf", "wheel_rf", "wheel_lr", "wheel_rr"):
+                self.assertIn(wk, alp_parts)
+            self.assertGreater(sc_alp.manifest["bounds"]["wheelbase_m"], 2.7)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

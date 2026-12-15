@@ -638,15 +638,61 @@ _CORNER_TOKEN_ALIASES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
 
 
 def _match_corner_token(tokens: List[str], prefixes: Tuple[str, ...]) -> Optional[str]:
-    """Match e.g. DISC_LF / DISC_FL / ORECA_03A_DISC_LF_LADX -> 'LF'."""
-    for suffix, aliases in _CORNER_TOKEN_ALIASES:
+    """Match e.g. WHEEL_LR / DISC_RF / ORECA_03A_DISC_LF_LADX -> 'LR'/'RF'/'LF'.
+
+    CRITICAL: Walk parent-to-child (root -> leaf) and check ALL 4 corners at each ancestor,
+    preferring exact AC1 hierarchy dummy names (WHEEL_LR, WHEEL_RR, SUSP_RF, HUB_RF, DISC_RF)
+    over cloned child mesh names (e.g. WHEEL_LR/_wheel_lf__009, WHEEL_RR/RIM_RR/RIM_LR_MESH1)!
+    """
+    # Pass 1: Authoritative exact AC1 parent dummy match (parent-first across all 4 corners)
+    for t in tokens:
         for pref in prefixes:
-            for al in aliases:
-                exact = f"{pref}_{al}"
-                for t in tokens:
-                    if t == exact or t.endswith(f"_{exact}") or f"_{exact}_" in t or t.startswith(f"{exact}_"):
+            for suffix, aliases in _CORNER_TOKEN_ALIASES:
+                for al in aliases:
+                    if t == f"{pref}_{al}":
+                        return suffix
+    # Pass 2: Prefixed/suffixed substring match (parent-first across all 4 corners)
+    for t in tokens:
+        for pref in prefixes:
+            for suffix, aliases in _CORNER_TOKEN_ALIASES:
+                for al in aliases:
+                    exact = f"{pref}_{al}"
+                    if t.endswith(f"_{exact}") or f"_{exact}_" in t or t.startswith(f"{exact}_"):
                         return suffix
     return None
+
+
+def _resolve_spatial_corner(
+    pos: np.ndarray,
+    current_suf: str,
+    wheel_positions: Dict[str, Tuple[float, float, float]],
+) -> str:
+    """Guard against artist copy-pasted corner names (e.g. SUP_UPPER_RR/SUSP_LR_upper_mesh1 or
+    misnamed root dummies) by checking actual 3D world centroid against all 4 WHEEL_* hubs.
+    """
+    if len(pos) == 0 or not wheel_positions or f"WHEEL_{current_suf}" not in wheel_positions:
+        return current_suf
+    c = pos.mean(axis=0)
+    if not np.all(np.isfinite(c)):
+        return current_suf
+    cx, cy, cz = float(c[0]), float(c[1]), float(c[2])
+    cur_w = wheel_positions[f"WHEEL_{current_suf}"]
+    d_cur = math.sqrt((cx - cur_w[0]) ** 2 + (cy - cur_w[1]) ** 2 + (cz - cur_w[2]) ** 2)
+    if d_cur <= 0.50:
+        return current_suf
+    best_suf = current_suf
+    best_d = d_cur
+    for suf in ("LF", "RF", "LR", "RR"):
+        wp = wheel_positions.get(f"WHEEL_{suf}")
+        if wp is None:
+            continue
+        d = math.sqrt((cx - wp[0]) ** 2 + (cy - wp[1]) ** 2 + (cz - wp[2]) ** 2)
+        if d < best_d:
+            best_d = d
+            best_suf = suf
+    if best_suf != current_suf and best_d < 0.40:
+        return best_suf
+    return current_suf
 
 
 def _nearest_wheel_corner(
@@ -1916,13 +1962,17 @@ def convert_meshes(
                 is_tyre_sub = (mat_cat == "tyre") or any(k in km.name.lower() for k in ("tyre", "tire", "tread", "sidewall"))
                 if strip_ac1_tyres and is_tyre_sub:
                     continue
-                if grp == "rim_lf":
+                suf_r = grp[4:].upper()
+                if np.all(np.isfinite(km.world_matrix)) and len(km.positions) > 0:
+                    w_pts_chk = km.positions @ km.world_matrix[:3, :3] + km.world_matrix[3, :3]
+                    suf_r = _resolve_spatial_corner(w_pts_chk, suf_r, out.wheel_positions)
+                if suf_r == "LF":
                     pos, nrm, uv, tan4, idx = _transform_mesh_to_space(km, rim_lf_inv)
                     rlf_acc.add(batch_name, mat_path, pos, nrm, uv, tan4, idx)
-                elif grp == "rim_rf":
+                elif suf_r == "RF":
                     pos, nrm, uv, tan4, idx = _transform_mesh_to_space(km, rim_rf_inv)
                     rrf_acc.add(batch_name, mat_path, pos, nrm, uv, tan4, idx)
-                elif grp == "rim_lr":
+                elif suf_r == "LR":
                     pos, nrm, uv, tan4, idx = _transform_mesh_to_space(km, rim_lr_inv)
                     rlr_acc.add(batch_name, mat_path, pos, nrm, uv, tan4, idx)
                 else:
@@ -2003,6 +2053,12 @@ def convert_meshes(
                                 target_b = hub_b
                         ext_acc.add(eb_name, em_path, cp, cn, cuv, ctan, cidx, bone_name=target_b)
                     continue
+
+                # Spatial corner sanity check for explicit DISC_* / SUSP_* (catches artist copy-pasted names like SUP_UPPER_RR/SUSP_LR)
+                if len(bone) == 7 and bone.startswith(("DISC_", "SUSP_")):
+                    pref_b, suf_b = bone[:5], bone[5:]
+                    real_suf = _resolve_spatial_corner(pos, suf_b, out.wheel_positions)
+                    bone = f"{pref_b}{real_suf}"
 
                 # Resolve spatial auto-corner assignment for un-suffixed brake discs / calipers!
                 if bone in ("DISC_AUTO", "SUSP_AUTO"):

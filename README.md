@@ -12,7 +12,7 @@
   &nbsp;|&nbsp;
   <a href="https://www.bilibili.com/video/BV1HcCmzFE8H/"><strong>Bilibili (中文演示 · BV1HcCmzFE8H)</strong></a>
   &nbsp;|&nbsp;
-  <a href="https://github.com/ArakiW/ac2evo-converter/releases"><strong>Download Portable EXE (v0.15.2)</strong></a>
+  <a href="https://github.com/ArakiW/ac2evo-converter/releases"><strong>Download Portable EXE (v0.15.3)</strong></a>
 </p>
 
 <p align="center">
@@ -53,7 +53,7 @@ Before running the converter, make sure you have installed via **Steam**:
 
 #### Option 1: Portable Windows EXE (Recommended — No Python Needed)
 
-1. Download the latest `AC2EVO_Converter_v0.15.2_win64.zip` from **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)**.
+1. Download the latest `AC2EVO_Converter_v0.15.3_win64.zip` from **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)**.
 2. **Extract the full archive** to any folder (keep `AC2EVO_Converter.exe` next to its `_internal` folder).
 3. Double-click `AC2EVO_Converter.exe` to launch **ac2evo Studio** — a **100% pure native Qt 6 + OpenGL 3.3 desktop application** (zero browser, zero Microsoft Edge, zero WebView2, zero local HTTP ports; pass `--legacy-tk` for classic Tkinter).
 4. Drag-and-drop AC1 car/track **folders**, `.zip` archives, or ready `.kspkg` / `.json` mods directly onto the window, or pick from your scanned local AC1 library.
@@ -96,9 +96,14 @@ python -m ac2evo convert ks_pagani_huayra_bc --workspace
 python scripts/build_release_package.py
 ```
 
-### ✨ Core Highlights (v0.15.2)
+### ✨ Core Highlights (v0.15.3)
 
-- **Full 3D Inclined Kingpin & Articulated Suspension Linkage Solver (New in v0.15.2)**: Upgrades front steering from a vertical pivot to a full **3D inclined Caster + KPI kingpin axis** (`HUB_LF`/`HUB_RF` local `+Y` matching official AC EVO `Giulia GTAm` / `RX-7 FD`), automatically separates and binds steering track rods / tie-rods (`SUSP_STEER_*` + `DIR_SUSP_STEER_*`) and diagonal pushrods / pull-rods (`SUSP_PUSHROD_*` + `DIR_SUSP_PUSHROD_*`) across all F1/open-wheel cars (all 10 ACFL F1 2024 teams, Ferrari 312T, Ford GT40, etc.), solves real-time 2-point axial linkage kinematics in the 3D Showroom with zero nosecone/upright gaps or clipping, and adapts the Showroom steering slider range dynamically to each car's real mechanical full lock (`±20°` F1, `±18°` 312T, `±30°–32°` GT/road).
+- **Straight-Alpha Texture Pipeline, Full AC1 Showroom Rendering & Kunos-Spec Light Covers (New in v0.15.3)**:
+  - **Straight-Alpha RGB Preservation**: Replaces Pillow premultiplied RGBA resizing with channel-independent straight-alpha resampling across every texture mipmap and Showroom decode path — fixing AC1 `ksPerPixelMultiMap` liveries & light textures whose alpha channel is a detail mask (`A=0`, such as Audi R8 LMS EVO2 GT3's BC7 Scherer Sport PHX livery) from turning pitch black.
+  - **True-to-Game AC1 `.kn5` Showroom Preview**: Adds `data.acd` fallback for `lights.ini` & `blurred_objects.ini`, skips UI `preview.jpg`/`livery.png` when resolving skin texture overrides, composites `useDetail + txDetail` paint/leather baking, skips `ksBrokenGlass` damage overlays, aligns cambered wheels, and binds real `lights.ini` illumination directly on unconverted AC1 cars.
+  - **Restored Headlight / Taillight Covers & Combined Lightbars**: Emits standalone Kunos-spec `VehicleGlass` (`baseMaterialPath=""`, `Reflectance=0.5`, preserving `txDiffuse` + `NormalMap`) for headlight/taillight lenses, fixes `BLEND_ALPHA_BLEND` Showroom rendering (`blend_pbr`) so tinted taillight lenses no longer block glowing bulbs (e.g. Skyline R34 round taillights), splits combined front+rear lightbars by Z-zone (Ferrari 499P rear LED blade), and promotes rear brake meshes on brake-only classic cars (Lamborghini Countach).
+  - **Exact Suspension LookAt Orientation, Wheel-Hub Unbinding & Physics-to-Mesh Alignment**: Aligns every `DIR_SUSP_*` LookAt bone's world `+X` axis directly at its target (`dot == +1.000`, matching official AC EVO cars), adds `SUSP_ARM_UP_*` / `SUSP_ARM_LOW_*` wishbone LookAt bones (+ sponsor decals) and wider F1 pushrod/track-rod detection across all 10 ACFL F1 2024 teams & Countach `armL`/`armR`, guards non-circular calipers under `SUSP_*` from spinning (Shelby Cobra), extracts circular wheel-hub/backplate/upright components welded onto `CAR_BODY` (Ferrari 499P `Object-18`), and syncs `CarData` wheelbase, tracks, and `bodyMeshOffset.z` to `< 1.5 cm` of the 3D exterior mesh.
+- **Full 3D Inclined Kingpin & Articulated Suspension Linkage Solver (v0.15.2)**: Upgrades front steering from a vertical pivot to a full **3D inclined Caster + KPI kingpin axis** (`HUB_LF`/`HUB_RF` local `+Y` matching official AC EVO `Giulia GTAm` / `RX-7 FD`), automatically separates and binds steering track rods / tie-rods (`SUSP_STEER_*` + `DIR_SUSP_STEER_*`) and diagonal pushrods / pull-rods (`SUSP_PUSHROD_*` + `DIR_SUSP_PUSHROD_*`) across all F1/open-wheel cars (all 10 ACFL F1 2024 teams, Ferrari 312T, Ford GT40, etc.), solves real-time 2-point axial linkage kinematics in the 3D Showroom with zero nosecone/upright gaps or clipping, and adapts the Showroom steering slider range dynamically to each car's real mechanical full lock (`±20°` F1, `±18°` 312T, `±30°–32°` GT/road).
 
 - **Official Pop-Up Headlight Animations (`lights.ksanim` → `car_animations.lights`, New in v0.15.0)**: Converts AC1 `animations/lights.ksanim` (v1 & v2) directly into official AC EVO `<car>_ext_lights.animation` (`AnimationData`), preserves pop-up headlight bones on `exterior.mesh`, wires `ActorData.car.car_animations.lights`, and animates pop-up pods smoothly open/closed in the live 3D Showroom (verified on Ferrari 512 TR, Ferrari F40, Lamborghini Countach, Mazda RX-7, and Toyota AE86).
 - **Synchronized Steering Axis, Calipers (`SUSP_*`), Brake Rotors (`DISC_*`) & Wheels (New in v0.15.0)**: Emits the full official 5-bone-per-corner suspension rig (`HUB_*` → `SUSP_*`, `DISC_*`, `WHEEL_*`, `TYRE_*`), auto-assigns/splits brake discs and calipers onto `DISC_*` & `SUSP_*` so calipers steer with the wheel without spinning while rotors steer & spin coaxially in both AC EVO in-game and the 3D Showroom.
@@ -148,7 +153,7 @@ python scripts/build_release_package.py
 
 #### 方式一：下载绿色免安装 EXE（推荐，无需 Python）
 
-1. 前往 **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)** 下载最新 `AC2EVO_Converter_v0.15.2_win64.zip`。
+1. 前往 **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)** 下载最新 `AC2EVO_Converter_v0.15.3_win64.zip`。
 2. **完整解压**到任意目录（保持 `AC2EVO_Converter.exe` 与同级 `_internal` 文件夹在一起）。
 3. 双击 `AC2EVO_Converter.exe` 启动 **100% 纯原生 Qt 6 + OpenGL 3.3 桌面客户端** `ac2evo Studio`（零浏览器、零微软 Edge、零 WebView2、零本地端口；如需旧版 Tkinter 界面，可带 `--legacy-tk` 参数运行）。
 4. 支持直接把 AC1 车辆/赛道**整个文件夹**、`.zip` 或成品 `.kspkg` / `.json` 拖进窗口安装或预选，也可在左侧本地库批量勾选一键转换。
@@ -191,9 +196,14 @@ python -m ac2evo convert ks_pagani_huayra_bc --workspace
 python scripts/build_release_package.py
 ```
 
-### ✨ 当前版本核心特性（v0.15.2）
+### ✨ 当前版本核心特性（v0.15.3）
 
-- **真实 3D 倾斜主销轴 + 悬挂连杆实时运动学求解（v0.15.2 新增）**：将前轮转向升级为包含真实主销后倾角（Caster）与内倾角（KPI）的 **3D 倾斜主销轴**（`HUB_LF`/`HUB_RF` 局部 `+Y` 轴完全对齐官方 `Giulia GTAm` / `RX-7 FD`），自动拆离并绑定前转向拉杆（`SUSP_STEER_*` + `DIR_SUSP_STEER_*`）与推杆/拉杆（`SUSP_PUSHROD_*` + `DIR_SUSP_PUSHROD_*`，完整覆盖全 10 支 ACFL F1 2024 车队、法拉利 312T、福特 GT40 等车型）；3D 展厅内置 60 FPS 两点纯轴向连杆实时求解，保证满舵时车鼻端与立柱端零缝隙、零穿模，并按每辆车真实机械满舵角自动匹配转向滑块范围（F1 `±20°`、312T `±18°`、房车/跑车 `±30°–32°`）。
+- **AC1 展厅正确渲染、车灯壳恢复与悬挂/轮毂/刹车盘片精准对齐（v0.15.3 重点修复）**：
+  - **无预乘 Straight-Alpha 贴图管线**：修复 Pillow 缩放 RGBA 时自动用 `Alpha=0` 预乘抹黑 RGB 的问题（彻底修复奥迪 R8 LMS EVO2 GT3 等 BC7 涂装与车灯贴图变黑）。
+  - **AC1 原车展厅渲染全面修复**：补齐 `data.acd` 回退读取 `lights.ini` / `blurred_objects.ini`、过滤皮肤目录 `preview.jpg`/`livery.png` 避免误盖、完整烘焙 `useDetail + txDetail` 车漆与真皮内饰、剔除 `ksBrokenGlass` 碎玻璃叠层、对齐倾角轮毂并绑定真实 `lights.ini` 车灯发光（Pagani、R34、R8、512TR、Countach 在 AC1 与 EVO 展厅中呈现 1:1 一致画质）。
+  - **车灯壳与前后灯组完整恢复**：为透明/彩色/纹路车灯罩生成独立 Kunos 规范 `VehicleGlass`（`baseMaterialPath=""`、`Reflectance=0.5` 并保留 `txDiffuse` + `NormalMap`），新增 `blend_pbr` 着色修复透明灯壳遮挡尾灯（如 R34 四圆尾灯），支持前后合并灯带按 Z 轴自动切分（法拉利 499P 尾部贯穿式 LED 灯带）与纯刹车灯车型尾灯自动提升（兰博基尼 Countach）。
+  - **悬挂 LookAt 骨骼轴向、轮内焊死件剥离与物理-网格零误差同步**：全部 `DIR_SUSP_*` 骨骼局部 `+X` 轴 100% 指向目标（`dot == +1.000`，与 Kunos 官方车一致），新增前上下叉臂 `SUSP_ARM_UP_*` / `SUSP_ARM_LOW_*` 骨骼并覆盖全部 10 支 ACFL F1 2024 车队与 Countach 转向拉杆；拦截 `SUSP_*` 下共享 `ksBrakeDisc` 的非圆形卡钳防自转（Shelby Cobra），自动剥离焊死在 `CAR_BODY` 内的轮内轮毂板/防尘罩/立柱支架（法拉利 499P `Object-18`），并将 `CarData` 轴距、轮距与 `bodyMeshOffset.z` 与 3D 网格同步至误差 `< 1.5 cm`。
+- **真实 3D 倾斜主销轴 + 悬挂连杆实时运动学求解（v0.15.2）**：将前轮转向升级为包含真实主销后倾角（Caster）与内倾角（KPI）的 **3D 倾斜主销轴**（`HUB_LF`/`HUB_RF` 局部 `+Y` 轴完全对齐官方 `Giulia GTAm` / `RX-7 FD`），自动拆离并绑定前转向拉杆（`SUSP_STEER_*` + `DIR_SUSP_STEER_*`）与推杆/拉杆（`SUSP_PUSHROD_*` + `DIR_SUSP_PUSHROD_*`，完整覆盖全 10 支 ACFL F1 2024 车队、法拉利 312T、福特 GT40 等车型）；3D 展厅内置 60 FPS 两点纯轴向连杆实时求解，保证满舵时车鼻端与立柱端零缝隙、零穿模，并按每辆车真实机械满舵角自动匹配转向滑块范围（F1 `±20°`、312T `±18°`、房车/跑车 `±30°–32°`）。
 
 - **官方跳灯动画全链路支持（v0.15.0 新增）**：自动解析 AC1 `animations/lights.ksanim`（v1/v2），转换为官方标准 AC EVO `<car>_ext_lights.animation` 并绑定 `ActorData.car.car_animations.lights` 与 `exterior.mesh` 跳灯骨骼，同时在 3D 展厅切换「车灯 / 跳灯开关」时实时平滑开合（已实测法拉利 512 TR、F40、兰博基尼 Countach、马自达 RX-7、丰田 AE86）。
 - **转向轴 / 刹车卡钳（`SUSP_*`）/ 刹车盘（`DISC_*`）/ 轮毂轮胎 100% 同步联动（v0.15.0 修复）**：补齐官方 5 骨骼单轮结构（`HUB_*` → `SUSP_*`、`DISC_*`、`WHEEL_*`、`TYRE_*`），并自动将卡钳绑定到 `SUSP_*`、刹车盘绑定到 `DISC_*`，彻底解决游戏内与 3D 展厅中转向时卡钳/刹车盘与轮胎轮毂脱节及轮毂不转的问题。

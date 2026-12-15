@@ -33,14 +33,30 @@ from .ac1_reader import (
     read_acd_archive,
 )
 from .kspkg import KsPkgReader
+from .lights_converter import discover_exterior_lights
+from .material_converter import classify_ac1_material
 from .mesh_converter import (
+    _ancestor_tokens,
+    _classify_body_in_wheel_component,
+    _classify_node_part,
+    _find_node_world_matrix,
+    _make_wheel_align_inv,
+    _nearest_wheel_corner,
+    _split_mesh_by_wheel_corners,
     _split_strict_mesh_components,
     analyze_front_suspension_rig,
     compute_front_kingpin_positions,
 )
 from .proto_loader import get_message_class
 from .sdk_bridge import AceEnvironment, detect_environment
-from .texture_converter import TILE_BYTES, _open_image_fast
+from .texture_converter import (
+    TILE_BYTES,
+    _open_image_fast,
+    _resize_rgba_straight,
+    _thumbnail_rgba_straight,
+    analyze_ac1_texture_stats,
+    bake_ac1_detail_albedo_image,
+)
 from .workshop import _find_car_root
 
 
@@ -201,11 +217,10 @@ def _untile_evo_texture_mip(
                 rgba_u8[:, :, 3] = 255
                 return (mw, mh, "RGBA", rgba_u8.tobytes())
 
-            # Downsample oversized untiled/single-mip RGBA/BGRA cleanly
+            # Downsample oversized untiled/single-mip RGBA/BGRA cleanly (straight-alpha preserves RGB where A=0!)
             if max(mw, mh) > max_dim:
                 arr = np.ascontiguousarray(dst[:, :, [2, 1, 0, 3]] if kind == "bgra" else dst)
-                im = Image.fromarray(arr, mode="RGBA")
-                im.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
+                im = _thumbnail_rgba_straight(Image.fromarray(arr, mode="RGBA"), max_dim, Image.Resampling.BILINEAR)
                 return (im.width, im.height, "RGBA", im.tobytes("raw", "RGBA", 0, 1))
             return (mw, mh, gl_tag, np.ascontiguousarray(dst).tobytes())
 
@@ -330,7 +345,7 @@ def decode_showroom_texture_gpu(
                     op_im = _gpu_tex_to_pil_rgba(*op_gpu)
                     if base_im is not None and op_im is not None:
                         if op_im.size != base_im.size:
-                            op_im = op_im.resize(base_im.size, Image.Resampling.BILINEAR)
+                            op_im = _resize_rgba_straight(op_im, base_im.size, Image.Resampling.BILINEAR)
                         base_im.putalpha(op_im.split()[0])
                         res = (base_im.width, base_im.height, "RGBA", base_im.tobytes("raw", "RGBA", 0, 1))
             if res is None:
@@ -338,15 +353,47 @@ def decode_showroom_texture_gpu(
         elif kind == "raw":
             im = _open_image_fast(payload, target_max_dim=max_dim).convert("RGBA")
             if max(im.width, im.height) > max_dim:
-                im.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
+                im = _thumbnail_rgba_straight(im, max_dim, Image.Resampling.BILINEAR)
             res = (im.width, im.height, "RGBA", im.tobytes("raw", "RGBA", 0, 1))
         elif kind == "file":
             p = Path(payload)
             if p.is_file():
                 im = _open_image_fast(p.read_bytes(), target_max_dim=max_dim).convert("RGBA")
                 if max(im.width, im.height) > max_dim:
-                    im.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
+                    im = _thumbnail_rgba_straight(im, max_dim, Image.Resampling.BILINEAR)
                 res = (im.width, im.height, "RGBA", im.tobytes("raw", "RGBA", 0, 1))
+        elif kind == "ac1_baked":
+            d_kind, d_val, det_kind, det_val, is_paint, rgb_scale = payload
+            d_raw = Path(d_val).read_bytes() if d_kind == "file" else d_val
+            det_raw = Path(det_val).read_bytes() if det_kind == "file" else det_val
+            im = bake_ac1_detail_albedo_image(
+                d_raw, det_raw, max_dim=max_dim, is_paint=bool(is_paint), rgb_scale=float(rgb_scale)
+            )
+            if im is not None:
+                res = (im.width, im.height, "RGBA", im.tobytes("raw", "RGBA", 0, 1))
+        elif kind == "ac1_scaled":
+            s_kind, s_val, rgb_scale = payload
+            s_raw = Path(s_val).read_bytes() if s_kind == "file" else s_val
+            im = _open_image_fast(s_raw, target_max_dim=max_dim).convert("RGBA")
+            if max(im.width, im.height) > max_dim:
+                im = _thumbnail_rgba_straight(im, max_dim, Image.Resampling.BILINEAR)
+            arr = np.asarray(im, dtype=np.float32).copy()
+            arr[:, :, :3] = np.clip(arr[:, :, :3] * float(rgb_scale), 0.0, 255.0)
+            im_s = Image.fromarray(arr.astype(np.uint8), mode="RGBA")
+            res = (im_s.width, im_s.height, "RGBA", im_s.tobytes("raw", "RGBA", 0, 1))
+        elif kind == "ac1_norm_cutout":
+            n_kind, n_val = payload
+            n_raw = Path(n_val).read_bytes() if n_kind == "file" else n_val
+            im = _open_image_fast(n_raw, target_max_dim=max_dim).convert("RGBA")
+            if max(im.width, im.height) > max_dim:
+                im = _thumbnail_rgba_straight(im, max_dim, Image.Resampling.BILINEAR)
+            arr = np.asarray(im, dtype=np.uint8).copy()
+            # Cutout decals/grilles/stitches whose mask is in txNormal.a -> neutral dark charcoal RGB + real alpha!
+            arr[:, :, 0] = 36
+            arr[:, :, 1] = 36
+            arr[:, :, 2] = 38
+            im_c = Image.fromarray(arr, mode="RGBA")
+            res = (im_c.width, im_c.height, "RGBA", im_c.tobytes("raw", "RGBA", 0, 1))
     except Exception:
         res = None
 
@@ -369,7 +416,7 @@ def get_showroom_texture_png(scene: ShowroomScene, idx: int, env: AceEnvironment
     if im is None:
         return None
     if max(im.width, im.height) > 512:
-        im.thumbnail((512, 512), Image.Resampling.LANCZOS)
+        im = _thumbnail_rgba_straight(im, 512, Image.Resampling.LANCZOS)
     bio = io.BytesIO()
     im.save(bio, format="PNG")
     data = bio.getvalue()
@@ -541,34 +588,62 @@ def _parse_evo_material(
     )
 
     alpha_mode = "opaque"
+    is_light_cover = (
+        any(
+            k in lname
+            for k in (
+                "lightglass", "light_glass", "lights_glass", "glass_light", "glass_tail",
+                "glass_blink", "glass_bilnk", "glass_head", "glass_rear", "reverse_glass",
+                "frontlens", "lens", "window_light", "lightcover", "light_cover",
+                "lights_alfa", "lights_alpha", "rainlight_glass", "headlight_glass",
+                "headlights_glass", "taillight_glass", "glasslights", "glass_lights",
+            )
+        )
+        or (mtype == "VehicleGlass" and not (md.baseMaterialPath or "").strip() and tex_idx is not None)
+    )
     if is_black_frit:
         alpha_mode = "opaque"
         color = [0.025, 0.028, 0.032, 1.0]
         roughness = 0.08
         metalness = 0.05
         clearcoat = 0.85
+    elif (mtype == "VehicleGlass" or ("glass" in lname and blend == 2)) and is_light_cover:
+        # Headlight / taillight covers & colored/fluted lenses: keep txDiffuse & use blend_pbr so housings
+        # stay glossy, colored, and transparent (letting VehicleLight reflectors shine cleanly through!)
+        alpha_mode = "blend_pbr"
+        roughness = 0.05
+        metalness = 0.04
+        clearcoat = 0.92
+        op_ov = _fvar(("OpacityOverride",), 0.42)
+        op_ov = max(0.28, min(0.85, op_ov))
+        if tex_idx is not None:
+            color = [1.0, 1.0, 1.0, round(op_ov, 3)]
+        else:
+            bc = color[:3]
+            if max(bc) < 0.25:
+                bc = [0.80, 0.86, 0.92]
+            color = [round(bc[0], 3), round(bc[1], 3), round(bc[2], 3), round(op_ov, 3)]
     elif mtype in ("VehicleGlass", "VehicleWindow") or ("glass" in lname and blend == 2):
         alpha_mode = "blend"
         roughness = 0.05
         metalness = 0.06
         clearcoat = 0.85
-        is_light_cover = any(k in lname for k in ("lightglass", "headlight_glass", "lamp_glass", "lens"))
         is_int_glass = (mtype == "VehicleWindow") or any(k in lname for k in ("int_", "gauge", "cluster", "dial"))
         op_ov = _fvar(("OpacityOverride",), 0.14 if is_int_glass else 0.22)
-        if is_light_cover:
-            op_ov = min(op_ov, 0.09)
-        elif is_int_glass:
+        if is_int_glass:
             op_ov = min(op_ov, 0.12)
         else:
             op_ov = max(0.12, min(0.32, op_ov))
         color = [0.10, 0.13, 0.16, round(op_ov, 3)]
-        tex_idx = None  # Glass tint/reflection comes cleanly from PBR Fresnel shader
-    elif blend == 1 or blend == 4 or (op_tex and blend != 0):
+        tex_idx = None  # Cabin glass tint/reflection comes cleanly from PBR Fresnel shader
+    elif blend == 1 or blend == 4:
         alpha_mode = "mask"
     elif blend == 2:
-        alpha_mode = "blend"
-        if color[3] > 0.92:
-            color[3] = 0.32
+        # BLEND_ALPHA_BLEND MUST stay smooth alpha-blended (never hijacked to opaque "mask" when op_tex is set,
+        # fixing R34 EXT_Lights_Alfa blocking taillights & decal/sticker soft edges!)
+        alpha_mode = "blend_pbr"
+        if not op_tex and color[3] > 0.92:
+            color[3] = 0.42
 
     if mtype == "CoherentDisplay" or ("display" in lname and "int_" in lname):
         color = [0.05, 0.08, 0.12, 1.0]
@@ -1668,18 +1743,39 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
 
     kn5: Ac1Kn5 = parse_kn5_file(kn5_path)
 
-    # Read optional lights.ini & blurred_objects.ini from data/
+    # Read lights.ini, blurred_objects.ini, suspensions.ini & car.ini from data/ with data.acd fallback!
     lights_ini: Dict[str, Dict[str, str]] = {}
-    blur_nodes: Set[str] = set()
+    blur_ini: Dict[str, Dict[str, str]] = {}
+    susp_ini: Dict[str, Dict[str, str]] = {}
+    car_ini: Dict[str, Dict[str, str]] = {}
     if (p / "data" / "lights.ini").is_file():
         lights_ini = parse_ini((p / "data" / "lights.ini").read_text(encoding="utf-8", errors="replace"))
     if (p / "data" / "blurred_objects.ini").is_file():
-        bini = parse_ini((p / "data" / "blurred_objects.ini").read_text(encoding="utf-8", errors="replace"))
-        for sk, sec in bini.items():
-            if sk.upper().startswith("OBJECT_"):
-                bn = (sec.get("NAME") or "").strip()
-                if bn and parse_float_str(sec.get("MIN_SPEED"), 0.0) > 0.0:
-                    blur_nodes.add(bn.upper())
+        blur_ini = parse_ini((p / "data" / "blurred_objects.ini").read_text(encoding="utf-8", errors="replace"))
+    if (p / "data" / "suspensions.ini").is_file():
+        susp_ini = parse_ini((p / "data" / "suspensions.ini").read_text(encoding="utf-8", errors="replace"))
+    if (p / "data" / "car.ini").is_file():
+        car_ini = parse_ini((p / "data" / "car.ini").read_text(encoding="utf-8", errors="replace"))
+    if (not lights_ini or not blur_ini or not susp_ini or not car_ini) and (p / "data.acd").is_file():
+        try:
+            acd_files = read_acd_archive(p / "data.acd", p.name)
+            if not lights_ini and acd_files.get("lights.ini"):
+                lights_ini = parse_ini(acd_files["lights.ini"].decode("utf-8", errors="replace"))
+            if not blur_ini and acd_files.get("blurred_objects.ini"):
+                blur_ini = parse_ini(acd_files["blurred_objects.ini"].decode("utf-8", errors="replace"))
+            if not susp_ini and acd_files.get("suspensions.ini"):
+                susp_ini = parse_ini(acd_files["suspensions.ini"].decode("utf-8", errors="replace"))
+            if not car_ini and acd_files.get("car.ini"):
+                car_ini = parse_ini(acd_files["car.ini"].decode("utf-8", errors="replace"))
+        except Exception:
+            pass
+
+    blur_nodes: Set[str] = set()
+    for sk, sec in blur_ini.items():
+        if sk.upper().startswith("OBJECT_"):
+            bn = (sec.get("NAME") or "").strip()
+            if bn and parse_float_str(sec.get("MIN_SPEED"), 0.0) > 0.0:
+                blur_nodes.add(bn.upper())
 
     display_name = p.name
     brand = ""
@@ -1693,50 +1789,119 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
         except Exception:
             pass
 
+    # Pick the first real skin folder containing actual car texture overrides (never stop on preview.jpg/livery.png!)
+    _UI_SKIN_META = {"preview.jpg", "preview.jpeg", "preview.png", "livery.png", "livery.jpg", "livery.jpeg"}
     skin_tex_overrides: Dict[str, Path] = {}
     skins_dir = p / "skins"
     if skins_dir.is_dir():
         for sdir in sorted(d for d in skins_dir.iterdir() if d.is_dir()):
+            cand_ov: Dict[str, Path] = {}
             for tf in sdir.iterdir():
                 if tf.is_file() and tf.suffix.lower() in (".dds", ".png", ".jpg", ".jpeg"):
-                    skin_tex_overrides[tf.name.lower()] = tf
-            if skin_tex_overrides:
+                    ln_tf = tf.name.lower()
+                    if ln_tf not in _UI_SKIN_META:
+                        cand_ov[ln_tf] = tf
+            if cand_ov:
+                skin_tex_overrides = cand_ov
                 break
 
-    tex_map: Dict[str, int] = {}
-    tex_sources: List[Tuple[str, Any]] = []
+    kn5_tex_lower: Dict[str, bytes] = {}
+    for kt, tex_obj in kn5.textures.items():
+        if tex_obj.data:
+            kn5_tex_lower[kt.lower()] = tex_obj.data
 
-    def _get_ac1_tex(tname: str) -> Optional[int]:
-        if not tname or tname.lower() in ("null.dds", "null.png"):
+    def _resolve_ac1_src(tname: str) -> Optional[Tuple[str, Any]]:
+        if not tname:
             return None
-        lk = tname.lower()
-        if lk in tex_map:
-            return tex_map[lk]
+        lk = tname.lower().replace("/", "\\").split("\\")[-1]
+        if lk in ("", "null.dds", "null.png"):
+            return None
         if lk in skin_tex_overrides:
-            tex_map[lk] = len(tex_sources)
-            tex_sources.append(("file", str(skin_tex_overrides[lk])))
-            return tex_map[lk]
+            return ("file", str(skin_tex_overrides[lk]))
         if tname in kn5.textures and kn5.textures[tname].data:
-            tex_map[lk] = len(tex_sources)
-            tex_sources.append(("raw", kn5.textures[tname].data))
-            return tex_map[lk]
-        for kt, tex_obj in kn5.textures.items():
-            if kt.lower() == lk and tex_obj.data:
-                tex_map[lk] = len(tex_sources)
-                tex_sources.append(("raw", tex_obj.data))
-                return tex_map[lk]
+            return ("raw", kn5.textures[tname].data)
+        if lk in kn5_tex_lower:
+            return ("raw", kn5_tex_lower[lk])
         return None
 
+    def _read_ac1_src_bytes(src: Optional[Tuple[str, Any]]) -> Optional[bytes]:
+        if src is None:
+            return None
+        try:
+            return Path(src[1]).read_bytes() if src[0] == "file" else src[1]
+        except Exception:
+            return None
+
+    tex_map: Dict[Any, int] = {}
+    tex_sources: List[Tuple[str, Any]] = []
+
+    def _get_ac1_tex(tname: str, rgb_scale: float = 1.0) -> Optional[int]:
+        src = _resolve_ac1_src(tname)
+        if src is None:
+            return None
+        lk = tname.lower().replace("/", "\\").split("\\")[-1]
+        key = (lk, round(rgb_scale, 2))
+        if key in tex_map:
+            return tex_map[key]
+        idx_t = len(tex_sources)
+        tex_map[key] = idx_t
+        if rgb_scale < 0.99:
+            tex_sources.append(("ac1_scaled", (src[0], src[1], float(rgb_scale))))
+        else:
+            tex_sources.append(src)
+        return idx_t
+
+    def _get_ac1_baked_tex(diff_name: str, det_name: str, is_paint: bool, rgb_scale: float) -> Optional[int]:
+        d_src = _resolve_ac1_src(diff_name)
+        det_src = _resolve_ac1_src(det_name)
+        if d_src is None or det_src is None:
+            return _get_ac1_tex(diff_name, rgb_scale=rgb_scale)
+        k_d = diff_name.lower().replace("/", "\\").split("\\")[-1]
+        k_det = det_name.lower().replace("/", "\\").split("\\")[-1]
+        key = ("baked", k_d, k_det, bool(is_paint), round(rgb_scale, 2))
+        if key in tex_map:
+            return tex_map[key]
+        idx_t = len(tex_sources)
+        tex_map[key] = idx_t
+        tex_sources.append(("ac1_baked", (d_src[0], d_src[1], det_src[0], det_src[1], bool(is_paint), float(rgb_scale))))
+        return idx_t
+
+    def _get_ac1_norm_cutout_tex(norm_name: str) -> Optional[int]:
+        n_src = _resolve_ac1_src(norm_name)
+        if n_src is None:
+            return None
+        k_n = norm_name.lower().replace("/", "\\").split("\\")[-1]
+        key = ("norm_cutout", k_n)
+        if key in tex_map:
+            return tex_map[key]
+        idx_t = len(tex_sources)
+        tex_map[key] = idx_t
+        tex_sources.append(("ac1_norm_cutout", (n_src[0], n_src[1])))
+        return idx_t
+
     materials: List[Dict[str, Any]] = []
+    mat_categories: List[str] = []
     for am in kn5.materials:
+        cat = classify_ac1_material(am)
+        mat_categories.append(cat)
         nm = am.name.lower()
         sh = am.shader.lower()
-        tx_diff = am.textures.get("txDiffuse", "")
-        tex_idx = _get_ac1_tex(tx_diff)
+        tx_diff_slot = am.textures.get("txDiffuse") or ""
+        tx_detail_slot = am.textures.get("txDetail") or ""
+        tx_diff = tx_diff_slot or tx_detail_slot
+        tx_norm = am.textures.get("txNormal") or am.textures.get("txNormalDetail") or ""
+
+        ks_ambient = am.get_float("ksAmbient", 0.4)
+        ks_diffuse = am.get_float("ksDiffuse", 0.6)
+        ks_spec = am.get_float("ksSpecular", 0.3)
+        ks_spec_exp = am.get_float("ksSpecularEXP", 40.0)
+        fresnel_max = am.get_float("fresnelMaxLevel", 0.3)
+        use_detail = am.get_float("useDetail", 0.0) >= 0.5
+
         alpha_mode = "opaque"
-        color = [0.85, 0.86, 0.88, 1.0]
-        roughness = 0.38
-        metalness = 0.15
+        color = [1.0, 1.0, 1.0, 1.0]
+        roughness = max(0.16, min(0.92, 1.0 - (min(ks_spec_exp, 200.0) / 200.0) ** 0.45 * 0.80))
+        metalness = 0.05
         clearcoat = 0.0
         uv_scale = [1.0, 1.0]
         if "uvmult" in sh:
@@ -1745,50 +1910,114 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
                 uv_scale = [round(dm, 2), round(dm, 2)]
         light_role = ""
         light_color = [0.0, 0.0, 0.0]
+        tex_idx: Optional[int] = None
 
-        is_black_frit = am.blend_mode == 0 and not am.alpha_tested and any(k in nm for k in ("blackglass", "glass_black", "black_glass"))
-        if "mirro" in nm or "mirror" in sh:
+        if cat == "mirror":
             color = [0.22, 0.25, 0.29, 1.0]
             roughness = 0.05
             metalness = 0.96
-            tex_idx = None
-        elif is_black_frit:
+        elif cat == "gloss_black":
             color = [0.025, 0.028, 0.032, 1.0]
             roughness = 0.08
+            metalness = 0.05
             clearcoat = 0.85
-        elif "windscreen" in sh or "glass" in nm or "window" in nm:
+        elif cat == "light_glass":
+            alpha_mode = "blend_pbr"
+            roughness = 0.05
+            metalness = 0.04
+            clearcoat = 0.92
+            d_src = _resolve_ac1_src(tx_diff)
+            d_raw = _read_ac1_src_bytes(d_src)
+            (mr, mg, mb), chroma, med_a, _ = analyze_ac1_texture_stats(d_raw)
+            is_colored_lens = (
+                chroma >= 0.14
+                or any(k in nm for k in ("red", "tail", "rear", "blink", "bilnk", "amber", "orange", "yellow", "alfa", "alpha"))
+            )
+            if d_raw is not None and (mr + mg + mb) > 0.08:
+                tex_idx = _get_ac1_tex(tx_diff)
+            if is_colored_lens:
+                op_v = max(0.45, min(0.72, med_a if med_a < 0.90 else 0.54))
+                color = [1.0, 1.0, 1.0, round(op_v, 3)] if tex_idx is not None else [max(0.20, mr), max(0.06, mg), max(0.06, mb), round(op_v, 3)]
+            else:
+                op_v = 0.36
+                color = [1.0, 1.0, 1.0, op_v] if tex_idx is not None else [0.82, 0.88, 0.94, op_v]
+        elif cat in ("glass_ext", "glass_int"):
             alpha_mode = "blend"
-            is_lcover = any(k in nm for k in ("lightglass", "headlight_glass", "lamp_glass", "lens"))
-            color = [0.10, 0.13, 0.16, 0.09 if is_lcover else 0.18]
+            color = [0.10, 0.13, 0.16, 0.12 if cat == "glass_int" else 0.20]
             roughness = 0.05
             metalness = 0.06
             clearcoat = 0.85
-            tex_idx = None
-        elif am.alpha_tested:
-            alpha_mode = "mask"
-        elif am.blend_mode == 1:
-            alpha_mode = "blend"
-            color[3] = 0.36
+        elif cat != "skip_damage":
+            is_pitch_black = ks_diffuse <= 0.01 and ks_ambient <= 0.02 and cat != "light"
+            is_null_diff = tx_diff_slot.lower().replace("/", "\\").split("\\")[-1] in ("", "null.dds", "null.png")
+            same_diff_norm = bool(tx_diff_slot and tx_norm and tx_diff_slot.lower() == tx_norm.lower())
+            uses_norm_cutout = bool(
+                tx_norm and (am.blend_mode == 1 or am.alpha_tested) and (same_diff_norm or (is_null_diff and is_pitch_black))
+            )
 
-        if any(k in nm for k in ("skin", "paint", "body", "carpaint")) or "carpaint" in sh:
-            roughness = 0.20
-            metalness = 0.28
-            clearcoat = 0.82
-        elif any(k in nm for k in ("chrome", "metal", "rim", "alum", "steel")):
-            roughness = 0.22
-            metalness = 0.85
-        elif any(k in nm for k in ("tyre", "tire", "rubber")):
-            roughness = 0.82
-            metalness = 0.0
-        elif "carbon" in nm:
-            roughness = 0.28
-            metalness = 0.22
-            clearcoat = 0.5
+            rgb_scale = 1.0
+            if not is_pitch_black and cat not in ("paint", "light", "rim") and max(ks_diffuse, ks_ambient) < 0.22:
+                raw_scale = (max(ks_diffuse, ks_ambient) / 0.22) ** 1.15
+                min_floor = 0.58 if (cat == "interior" or any(k in nm for k in ("leather", "alcantara", "seat", "dash", "carpet", "cloth", "fabric", "stwheel", "belt"))) else 0.25
+                rgb_scale = max(min_floor, min(1.0, raw_scale))
 
-        if not any(g in nm for g in ("glass", "window", "skin", "body", "carpaint")):
-            if any(k in nm for k in ("light", "lamp", "led", "headlight", "taillight", "brakelight")):
-                if any(k in nm for k in ("tail", "rear", "brake", "stop")):
+            if uses_norm_cutout:
+                tex_idx = _get_ac1_norm_cutout_tex(tx_norm)
+            elif is_pitch_black:
+                tex_idx = None
+                color = [0.028, 0.030, 0.034, 1.0]
+            elif use_detail and tx_diff_slot and tx_detail_slot and not is_null_diff:
+                tex_idx = _get_ac1_baked_tex(tx_diff_slot, tx_detail_slot, is_paint=(cat == "paint"), rgb_scale=rgb_scale)
+            elif not is_null_diff:
+                tex_idx = _get_ac1_tex(tx_diff, rgb_scale=rgb_scale)
+            elif tx_detail_slot:
+                tex_idx = _get_ac1_tex(tx_detail_slot, rgb_scale=rgb_scale)
+
+            if tex_idx is None and not is_pitch_black:
+                c_sh = max(0.10, min(0.88, ks_diffuse if ks_diffuse > 0.05 else max(0.08, ks_ambient)))
+                color = [round(c_sh, 3), round(c_sh, 3), round(c_sh, 3), 1.0]
+
+            if am.alpha_tested or uses_norm_cutout:
+                alpha_mode = "mask"
+            elif am.blend_mode == 1:
+                alpha_mode = "blend_pbr"
+                if tex_idx is None:
+                    color[3] = 0.42
+
+            if cat == "paint":
+                roughness = 0.22
+                metalness = max(0.15, min(0.45, fresnel_max * 0.45))
+                clearcoat = 0.88
+            elif cat in ("rim", "disc"):
+                roughness = min(roughness, 0.26)
+                metalness = 0.85
+            elif cat == "caliper":
+                roughness = 0.25
+                metalness = 0.35
+                clearcoat = 0.60
+            elif cat == "tyre":
+                roughness = 0.82
+                metalness = 0.0
+            elif cat == "interior":
+                roughness = max(0.48, roughness)
+                metalness = 0.04 if ks_spec < 0.5 else 0.35
+            elif cat == "light":
+                roughness = 0.14
+                metalness = 0.20
+                clearcoat = 0.80
+            elif "carbon" in nm:
+                roughness = 0.28
+                metalness = 0.22
+                clearcoat = 0.50
+            elif "chrome" in nm or ("reflection" in sh and fresnel_max >= 0.75 and ks_spec >= 0.6):
+                roughness = min(roughness, 0.16)
+                metalness = max(0.75, min(0.95, fresnel_max))
+
+            if cat == "light":
+                if any(k in nm for k in ("tail", "rear", "brake", "stop", "rain")):
                     light_role, light_color = "rear", [1.0, 0.04, 0.01]
+                elif any(k in nm for k in ("blink", "turn", "indic", "amber")):
+                    light_role, light_color = "blink", [1.0, 0.38, 0.02]
                 elif any(k in nm for k in ("head", "front", "drl")):
                     light_role, light_color = "head", [1.0, 0.96, 0.88]
 
@@ -1798,9 +2027,9 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
                 "path": am.name,
                 "type": am.shader,
                 "color": color,
-                "roughness": roughness,
-                "metalness": metalness,
-                "clearcoat": clearcoat,
+                "roughness": round(max(0.04, min(0.98, roughness)), 3),
+                "metalness": round(max(0.0, min(1.0, metalness)), 3),
+                "clearcoat": round(max(0.0, min(1.0, clearcoat)), 3),
                 "uv_scale": uv_scale,
                 "alpha_mode": alpha_mode,
                 "double_sided": alpha_mode != "opaque",
@@ -1810,44 +2039,57 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
             }
         )
 
+    # Discover real AC1 lights.ini exterior lights (including __FRONT / __REAR Z-split for combined lightbars like 499P!)
+    ext_light_disc = discover_exterior_lights(None, kn5, lights_ini_override=lights_ini)
+    ac1_light_spec_map: Dict[str, Any] = dict(ext_light_disc.mesh_specs)
+    ac1_light_mat_cache: Dict[Tuple[int, str], int] = {}
+
+    def _get_ac1_lit_mat(base_mid: int, lspec: Any) -> int:
+        ck = (base_mid, lspec.node_name_upper)
+        if ck in ac1_light_mat_cache:
+            return ac1_light_mat_cache[ck]
+        cloned = dict(materials[base_mid])
+        role_map = {
+            "head": "head", "headlight": "head", "drl": "drl",
+            "rear": "rear", "taillight": "rear", "brake": "brake",
+            "rain": "rear", "blink": "blink", "blinker": "blink",
+        }
+        r_str = role_map.get(lspec.role_tag, "head" if lspec.is_front else "rear")
+        cr, cg, cb = lspec.color_rgb
+        if (cr + cg + cb) < 0.05:
+            cr, cg, cb = (1.0, 0.04, 0.01) if r_str in ("rear", "brake") else (1.0, 0.96, 0.88)
+        cloned["light_role"] = r_str
+        cloned["light_color"] = [round(float(cr), 3), round(float(cg), 3), round(float(cb), 3)]
+        cloned["alpha_mode"] = "opaque"
+        if cloned["color"][3] < 0.99:
+            cloned["color"] = [cloned["color"][0], cloned["color"][1], cloned["color"][2], 1.0]
+        new_mid = len(materials)
+        materials.append(cloned)
+        ac1_light_mat_cache[ck] = new_mid
+        return new_mid
+
+    # Discover wheel centers & full camber/spin-axis alignment matrices (matches mesh_converter.py 1:1!)
     wheel_hubs: Dict[str, Tuple[float, float, float]] = {
         "lf": (0.80, 0.33, 1.35),
         "rf": (-0.80, 0.33, 1.35),
         "lr": (0.82, 0.34, -1.35),
         "rr": (-0.82, 0.34, -1.35),
     }
-    steer_hubs: Dict[str, Tuple[float, float, float]] = {}
-    steer_axes: Dict[str, Tuple[float, float, float]] = {}
-    max_steer_deg = 32
+    wheel_align_invs: Dict[str, np.ndarray] = {}
     for suf in ("lf", "rf", "lr", "rr"):
-        for cand in (f"WHEEL_{suf.upper()}", f"HUB_{suf.upper()}"):
-            found = False
-            for nd in kn5.nodes:
-                if nd.name.upper() == cand:
-                    t = nd.world_matrix[3, :3]
-                    if np.all(np.isfinite(t)) and float(np.linalg.norm(t)) > 0.05:
-                        wheel_hubs[suf] = (float(t[0]), float(t[1]), float(t[2]))
-                        found = True
-                        break
-            if found:
-                break
+        su = suf.upper()
+        wm = _find_node_world_matrix(kn5, (f"WHEEL_{su}", f"HUB_{su}"))
+        if wm is not None:
+            wheel_hubs[suf] = (float(wm[3, 0]), float(wm[3, 1]), float(wm[3, 2]))
+            wheel_align_invs[suf] = _make_wheel_align_inv(wm)
+        else:
+            fb = wheel_hubs[suf]
+            m_fb = np.eye(4, dtype=np.float32)
+            m_fb[3, :3] = (-fb[0], -fb[1], -fb[2])
+            wheel_align_invs[suf] = m_fb
 
-    # Analyze full 3D front suspension rig (inclined kingpin + articulated steering tie-rods & pushrods/pull-rods)
-    susp_ini: Dict[str, Dict[str, str]] = {}
-    car_ini: Dict[str, Dict[str, str]] = {}
-    if (p / "data" / "suspensions.ini").is_file():
-        susp_ini = parse_ini((p / "data" / "suspensions.ini").read_text(encoding="utf-8", errors="replace"))
-    if (p / "data" / "car.ini").is_file():
-        car_ini = parse_ini((p / "data" / "car.ini").read_text(encoding="utf-8", errors="replace"))
-    if (not susp_ini or not car_ini) and (p / "data.acd").is_file():
-        try:
-            acd_files = read_acd_archive(p / "data.acd", p.name)
-            if not susp_ini and acd_files.get("suspensions.ini"):
-                susp_ini = parse_ini(acd_files["suspensions.ini"].decode("utf-8", errors="replace"))
-            if not car_ini and acd_files.get("car.ini"):
-                car_ini = parse_ini(acd_files["car.ini"].decode("utf-8", errors="replace"))
-        except Exception:
-            pass
+    wheel_positions_up = {f"WHEEL_{k.upper()}": v for k, v in wheel_hubs.items()}
+
     max_steer_deg = 32
     if car_ini:
         ctrl = car_ini.get("CONTROLS", {})
@@ -1858,7 +2100,7 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
 
     front_rig = analyze_front_suspension_rig(
         kn5,
-        {f"WHEEL_{k.upper()}": v for k, v in wheel_hubs.items()},
+        wheel_positions_up,
         susp_ini=susp_ini or None,
     )
     steer_hubs: Dict[str, Tuple[float, float, float]] = {
@@ -1869,9 +2111,14 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
         "lf": front_rig.kingpin_axis.get("HUB_LF", (0.0, 1.0, 0.0)),
         "rf": front_rig.kingpin_axis.get("HUB_RF", (0.0, 1.0, 0.0)),
     }
+    # In Showroom (pure steering, zero heave), articulate only rack tie-rods & pushrods/pull-rods;
+    # wishbone A-arms (arm_up / arm_low) stay anchored on exterior (0.0mm fixed at kingpin!).
     ac1_link_meta: Dict[str, Dict[str, Any]] = {}
     link_bone_to_part: Dict[str, str] = {}
     for bname, spec in front_rig.links.items():
+        if spec.mode not in ("rack", "rocker"):
+            link_bone_to_part[bname] = "exterior"
+            continue
         sl = spec.side.lower()
         pkey = f"steer_link_{sl}" if spec.mode == "rack" else f"rod_link_{sl}"
         link_bone_to_part[bname] = pkey
@@ -1888,107 +2135,229 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
 
     popup_node_to_part, popup_part_meta = _extract_ac1_popup_map(kn5, p, lights_ini)
 
-    # Partition KN5 meshes properly using node_path.split("/")!
-    # Each entry in groups is a tuple (Ac1Mesh, Optional[int comp_idx]) so multi-component F1 wishbone/track-rod meshes split cleanly!
-    groups: Dict[str, List[Tuple[Ac1Mesh, Optional[int]]]] = {
+    # Accumulate already-transformed world chunks per showroom part: (mid_i, pos_world, nrm, uv, idx)
+    part_chunks: Dict[str, List[Tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = {
         "exterior": [], "interior": [],
         "wheel_lf": [], "wheel_rf": [], "wheel_lr": [], "wheel_rr": [],
         "disc_lf": [], "disc_rf": [], "disc_lr": [], "disc_rr": [],
         "caliper_lf": [], "caliper_rf": [], "caliper_lr": [], "caliper_rr": [],
     }
     for pk in popup_part_meta:
-        groups[pk] = []
+        part_chunks[pk] = []
     for pk in ac1_link_meta:
-        groups[pk] = []
+        part_chunks[pk] = []
+
+    def _transform_ac1_mesh(mesh_obj: Ac1Mesh, target_inv: Optional[np.ndarray] = None):
+        mat4 = mesh_obj.world_matrix if target_inv is None else (mesh_obj.world_matrix @ target_inv)
+        if not np.all(np.isfinite(mat4)) or not np.all(np.isfinite(mesh_obj.positions)):
+            return None
+        rot = mat4[:3, :3]
+        tr = mat4[3, :3]
+        pos = mesh_obj.positions @ rot + tr
+        if not np.all(np.isfinite(pos)) or float(np.max(np.abs(pos))) > 12.0:
+            return None
+        det = float(np.linalg.det(rot))
+        nmat = np.linalg.inv(rot).T if (math.isfinite(det) and abs(det) > 1e-8) else rot
+        nrm = np.nan_to_num(mesh_obj.normals @ nmat, nan=0.0)
+        nl = np.linalg.norm(nrm, axis=1, keepdims=True)
+        nrm = np.where(nl > 1e-6, nrm / np.maximum(nl, 1e-6), np.array([0.0, 1.0, 0.0], dtype=np.float32))
+        uv = np.nan_to_num(mesh_obj.uvs, nan=0.0)
+        idx = mesh_obj.indices.astype(np.uint32)
+        if math.isfinite(det) and det < 0.0:
+            idx = np.ascontiguousarray(idx.reshape(-1, 3)[:, [0, 2, 1]]).reshape(-1)
+        return pos.astype(np.float32), nrm.astype(np.float32), uv.astype(np.float32), idx
+
+    def _bone_to_ac1_part(bname: str) -> str:
+        if bname.startswith("DISC_") and len(bname) == 7:
+            return f"disc_{bname[5:].lower()}"
+        if bname.startswith("SUSP_") and len(bname) == 7:
+            return f"caliper_{bname[5:].lower()}"
+        return "exterior"
 
     for m in kn5.meshes:
-        if not m.visible or not m.renderable or len(m.positions) < 3 or len(m.indices) < 3:
-            continue
-        up_path = [t.upper() for t in m.node_path.split("/") if t]
-        if blur_nodes and any(t in blur_nodes for t in up_path):
-            continue
-        if any(any(bad in t for bad in ("DRIVER:", "AC_CREW", "CREW_", "COCKPIT_LR", "RIM_BLUR", "TYRE_BLUR", "WHEEL_BLUR", "BLUR_LF", "BLUR_RF", "BLUR_LR", "BLUR_RR", "BLURRED", "COLLIDER")) for t in up_path):
+        mid_i = max(0, min(len(materials) - 1, int(m.material_id)))
+        mcat = mat_categories[mid_i] if mid_i < len(mat_categories) else "generic"
+        grp, bone = _classify_node_part(m, mcat, None, blur_nodes, popup_node_to_part)
+        if grp == "skip":
             continue
 
-        # Articulated whole-mesh steering tie-rods (e.g. Ferrari 312T SteerArm_L SUB0+SUB1)
+        # Wheel meshes transformed straight into tilt-aligned local wheel frame!
+        if grp in ("rim_lf", "rim_rf", "rim_lr", "rim_rr"):
+            suf = grp[4:]
+            tf_w = _transform_ac1_mesh(m, wheel_align_invs[suf])
+            if tf_w is not None:
+                part_chunks[f"wheel_{suf}"].append((mid_i, *tf_w))
+            continue
+
+        tf = _transform_ac1_mesh(m, None)
+        if tf is None:
+            continue
+        pos, nrm, uv, idx = tf
+
+        if grp == "interior":
+            part_chunks["interior"].append((mid_i, pos, nrm, uv, idx))
+            continue
+
+        # Pop-up headlight pods (popup_node_to_part maps node token -> "popup_*")
+        if bone in popup_part_meta:
+            eff_mid = mid_i
+            toks_p = _ancestor_tokens(m.node_path)
+            lspec_p = ac1_light_spec_map.get(toks_p[-1]) if toks_p else None
+            if lspec_p is None and len(toks_p) >= 2 and (len(idx) // 3) <= 4500:
+                lspec_p = ac1_light_spec_map.get(toks_p[-2])
+            if lspec_p is not None:
+                eff_mid = _get_ac1_lit_mat(mid_i, lspec_p)
+            part_chunks[bone].append((eff_mid, pos, nrm, uv, idx))
+            continue
+
+        # Exterior light.ini match (including __FRONT / __REAR Z-split for combined lightbars like 499P!)
+        toks_e = _ancestor_tokens(m.node_path)
+        sp_front = None
+        sp_rear = None
+        eff_mid = mid_i
+        if toks_e:
+            leaf_t = toks_e[-1]
+            sp_front = ac1_light_spec_map.get(f"{leaf_t}__FRONT")
+            sp_rear = ac1_light_spec_map.get(f"{leaf_t}__REAR")
+            if sp_front is None and sp_rear is None and len(toks_e) >= 2 and (len(idx) // 3) <= 4500:
+                par_t = toks_e[-2]
+                sp_front = ac1_light_spec_map.get(f"{par_t}__FRONT")
+                sp_rear = ac1_light_spec_map.get(f"{par_t}__REAR")
+            if sp_front is None and sp_rear is None:
+                lspec = ac1_light_spec_map.get(leaf_t)
+                if lspec is None and len(toks_e) >= 2 and (len(idx) // 3) <= 4500:
+                    lspec = ac1_light_spec_map.get(toks_e[-2])
+                if lspec is not None:
+                    eff_mid = _get_ac1_lit_mat(mid_i, lspec)
+
+        if sp_front is not None or sp_rear is not None:
+            tris_lr = idx.reshape(-1, 3)
+            tri_zc = pos[tris_lr][:, :, 2].mean(axis=1)
+            for mask_z, l_sp in ((tri_zc >= 0.0, sp_front), (tri_zc < 0.0, sp_rear)):
+                if not np.any(mask_z):
+                    continue
+                sub_t = tris_lr[mask_z]
+                uniq_l, inv_l = np.unique(sub_t.reshape(-1), return_inverse=True)
+                lm_id = _get_ac1_lit_mat(mid_i, l_sp) if l_sp is not None else mid_i
+                part_chunks["exterior"].append(
+                    (lm_id, pos[uniq_l], nrm[uniq_l], uv[uniq_l], inv_l.astype(np.uint32))
+                )
+            continue
+
+        # Articulated whole-mesh steering tie-rods & wishbone sponsor decals
         if m.node_path in front_rig.whole_mesh_link_map:
             pk_link = link_bone_to_part.get(front_rig.whole_mesh_link_map[m.node_path], "exterior")
-            groups[pk_link].append((m, None))
+            part_chunks[pk_link].append((eff_mid, pos, nrm, uv, idx))
             continue
 
-        # Multi-component front suspension meshes (splits F1 track rod & pushrod/pull-rod cleanly from A-arms!)
+        # Multi-component front suspension meshes (track rod, pushrod, wishbones, plus circular wheel hub/backplates!)
         if m.node_path in front_rig.comp_mesh_link_map:
             cmap = front_rig.comp_mesh_link_map[m.node_path]
-            dummy_n = np.zeros_like(m.positions)
-            dummy_u = np.zeros((len(m.positions), 2), dtype=np.float32)
-            dummy_t = np.zeros((len(m.positions), 4), dtype=np.float32)
-            n_comps = len(_split_strict_mesh_components(m.positions, dummy_n, dummy_u, dummy_t, m.indices.astype(np.uint32)))
-            for ci_k in range(n_comps):
-                tb = cmap.get(ci_k)
-                pk_t = link_bone_to_part.get(tb, "exterior") if tb else "exterior"
-                groups[pk_t].append((m, ci_k))
+            dummy_t = np.zeros((len(pos), 4), dtype=np.float32)
+            comps_s = _split_strict_mesh_components(pos, nrm, uv, dummy_t, idx)
+            for ci_s, (cp, cn, cuv, _, cidx) in enumerate(comps_s):
+                tb = cmap.get(ci_s)
+                if tb:
+                    pk_t = link_bone_to_part.get(tb, "exterior")
+                else:
+                    hub_b = _classify_body_in_wheel_component(cp, wheel_positions_up, mcat)
+                    pk_t = _bone_to_ac1_part(hub_b) if hub_b else "exterior"
+                part_chunks[pk_t].append((eff_mid, cp, cn, cuv, cidx))
             continue
 
-        # Pop-up headlight pods first
-        placed = False
-        for t in reversed(up_path):
-            if t in popup_node_to_part:
-                groups[popup_node_to_part[t]].append((m, None))
-                placed = True
-                break
-        if placed:
-            continue
+        # Spatial auto-corner discs / calipers, Shelby Cobra caliper guard, and BODY_IN_WHEEL extraction
+        if bone in ("DISC_AUTO", "SUSP_AUTO"):
+            b_prefix = "DISC" if bone == "DISC_AUTO" else "SUSP"
+            span_x = float(pos[:, 0].max() - pos[:, 0].min())
+            span_z = float(pos[:, 2].max() - pos[:, 2].min())
+            if span_x > 0.70 or span_z > 0.90:
+                dummy_t = np.zeros((len(pos), 4), dtype=np.float32)
+                cparts = _split_mesh_by_wheel_corners(pos, nrm, uv, dummy_t, idx, wheel_positions_up)
+                if cparts:
+                    for csuf, (cp, cn, cuv, _, cidx) in cparts.items():
+                        part_chunks[_bone_to_ac1_part(f"{b_prefix}_{csuf}")].append((eff_mid, cp, cn, cuv, cidx))
+                    continue
+                bone = "CAR_BODY"
+            else:
+                near_suf = _nearest_wheel_corner(pos, wheel_positions_up, max_dist=0.52)
+                bone = f"{b_prefix}_{near_suf}" if near_suf else "CAR_BODY"
+        elif bone.startswith("DISC_") and len(bone) == 7:
+            suf_d = bone[5:]
+            if f"SUSP_{suf_d}" in toks_e and f"DISC_{suf_d}" not in toks_e and f"WHEEL_{suf_d}" not in toks_e:
+                wp_d = wheel_positions_up.get(f"WHEEL_{suf_d}")
+                if wp_d is not None:
+                    c_d = pos.mean(axis=0)
+                    sp_d = pos.max(axis=0) - pos.min(axis=0)
+                    if (
+                        math.hypot(float(c_d[1]) - wp_d[1], float(c_d[2]) - wp_d[2]) > 0.04
+                        or abs(float(sp_d[1]) - float(sp_d[2])) > 0.045
+                    ):
+                        bone = f"SUSP_{suf_d}"
+        elif bone.startswith("SUSP_") and mcat != "caliper":
+            if float(np.min(np.abs(pos[:, 0]))) < 0.35 and float(pos[:, 0].max() - pos[:, 0].min()) > 0.25:
+                bone = "CAR_BODY"
+        elif bone == "CAR_BODY" and mcat not in ("paint", "glass_ext", "glass_int", "light_glass", "light", "mirror", "skip_damage"):
+            has_in_wheel = False
+            for wp_w in wheel_positions_up.values():
+                wx_w, wy_w, wz_w = wp_w
+                if (
+                    float(pos[:, 0].max()) >= wx_w - 0.18
+                    and float(pos[:, 0].min()) <= wx_w + 0.18
+                    and float(pos[:, 2].max()) >= wz_w - 0.24
+                    and float(pos[:, 2].min()) <= wz_w + 0.24
+                ):
+                    dyz_w = np.hypot(pos[:, 1] - wy_w, pos[:, 2] - wz_w)
+                    if int(np.count_nonzero((dyz_w < 0.22) & (np.abs(pos[:, 0] - wx_w) < 0.16))) >= 40:
+                        has_in_wheel = True
+                        break
+            if has_in_wheel:
+                dummy_t = np.zeros((len(pos), 4), dtype=np.float32)
+                comps_w = _split_strict_mesh_components(pos, nrm, uv, dummy_t, idx)
+                reassigned_any = False
+                comp_targets = []
+                for cp, cn, cuv, _, cidx in comps_w:
+                    tb_w = _classify_body_in_wheel_component(cp, wheel_positions_up, mcat)
+                    if tb_w:
+                        reassigned_any = True
+                        comp_targets.append((_bone_to_ac1_part(tb_w), cp, cn, cuv, cidx))
+                    else:
+                        comp_targets.append(("exterior", cp, cn, cuv, cidx))
+                if reassigned_any:
+                    for pk_w, cp, cn, cuv, cidx in comp_targets:
+                        part_chunks[pk_w].append((eff_mid, cp, cn, cuv, cidx))
+                    continue
 
-        mat_nm = kn5.materials[m.material_id].name.lower() if 0 <= m.material_id < len(kn5.materials) else ""
-        leaf_up = up_path[-1] if up_path else ""
-        is_disc = any(k in leaf_up for k in ("BRAKEDISC", "BRAKE_DISC", "BRAKE_DISK", "ROTOR")) or any(k in mat_nm for k in ("brakedisc", "brake_disc", "brake_disk", "rotor"))
-        is_cal = any(k in leaf_up for k in ("CALIPER", "BREMBO")) or any(k in mat_nm for k in ("caliper", "brembo"))
+        part_chunks[_bone_to_ac1_part(bone)].append((eff_mid, pos, nrm, uv, idx))
 
-        for suf in ("lf", "rf", "lr", "rr"):
-            su = suf.upper()
-            if (is_disc or f"DISC_{su}" in up_path) and not is_cal:
-                if any(su in t for t in up_path):
-                    groups[f"disc_{suf}"].append((m, None))
-                    placed = True
-                    break
-            if is_cal and any(su in t for t in up_path):
-                groups[f"caliper_{suf}"].append((m, None))
-                placed = True
-                break
-            if f"WHEEL_{su}" in up_path or f"RIM_{su}" in up_path:
-                groups[f"wheel_{suf}"].append((m, None))
-                placed = True
-                break
-            if f"SUSP_{su}" in up_path or f"HUB_{su}" in up_path:
-                # Guard chassis-spanning tie-rods / cables under HUB_* so they stay anchored to chassis!
-                w_pts = m.positions @ m.world_matrix[:3, :3] + m.world_matrix[3, :3]
-                is_chassis_arm = (
-                    len(w_pts) > 0
-                    and np.all(np.isfinite(w_pts))
-                    and float(np.min(np.abs(w_pts[:, 0]))) < 0.35
-                    and float(w_pts[:, 0].max() - w_pts[:, 0].min()) > 0.25
-                )
-                groups["exterior" if is_chassis_arm else f"caliper_{suf}"].append((m, None))
-                placed = True
-                break
-        if placed:
+    # Recenter each wheel's (Y, Z) cylindrical spin axis to exact (0, 0) & keep wheel_hubs/steer_hubs synced!
+    for suf in ("lf", "rf", "lr", "rr"):
+        w_items = part_chunks[f"wheel_{suf}"]
+        if not w_items:
             continue
-        if any(t in ("COCKPIT_HR", "INT_BASE", "INTERIOR", "STEER_HR") or t.startswith("COCKPIT_HR") for t in up_path):
-            groups["interior"].append((m, None))
-        else:
-            groups["exterior"].append((m, None))
+        all_wp = np.concatenate([it[1] for it in w_items], axis=0)
+        cy = 0.5 * float(all_wp[:, 1].min() + all_wp[:, 1].max())
+        cz = 0.5 * float(all_wp[:, 2].min() + all_wp[:, 2].max())
+        if abs(cy) > 1e-4 or abs(cz) > 1e-4:
+            shift = np.array([0.0, cy, cz], dtype=np.float32)
+            part_chunks[f"wheel_{suf}"] = [(mi, p_w - shift, n_w, u_w, i_w) for mi, p_w, n_w, u_w, i_w in w_items]
+            ox, oy, oz = wheel_hubs[suf]
+            wheel_hubs[suf] = (ox, oy + cy, oz + cz)
+            if suf in steer_hubs:
+                sx, sy, sz = steer_hubs[suf]
+                steer_hubs[suf] = (sx, sy + cy, sz + cz)
 
     blob_parts: List[bytes] = []
     blob_cursor = [0]
     mesh_entries: List[Dict[str, Any]] = []
     light_clone_cache: Dict[Tuple[int, str], int] = {}
 
-    for gname, mlist in groups.items():
-        if not mlist:
+    for gname, clist in part_chunks.items():
+        if not clist:
             continue
         steer_piv: Optional[Tuple[float, float, float]] = None
         steer_ax: Optional[Tuple[float, float, float]] = None
         slink = ac1_link_meta.get(gname)
+        is_already_local = gname.startswith("wheel_")
         if slink is not None:
             po = slink["p_out"]
             pivot = (float(po[0]), float(po[1]), float(po[2]))
@@ -2012,35 +2381,9 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
         piv_arr = np.array(pivot, dtype=np.float32)
 
         by_mat: Dict[int, List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = {}
-        for m, comp_idx in mlist:
-            mat4 = m.world_matrix
-            if not np.all(np.isfinite(mat4)) or not np.all(np.isfinite(m.positions)):
-                continue
-            rot = mat4[:3, :3]
-            tr = mat4[3, :3]
-            pos = (m.positions @ rot + tr) - piv_arr
-            if float(np.max(np.abs(pos))) > 12.0:
-                continue
-            det = float(np.linalg.det(rot))
-            nmat = np.linalg.inv(rot).T if (math.isfinite(det) and abs(det) > 1e-8) else rot
-            nrm = np.nan_to_num(m.normals @ nmat, nan=0.0)
-            nl = np.linalg.norm(nrm, axis=1, keepdims=True)
-            nrm = np.where(nl > 1e-6, nrm / np.maximum(nl, 1e-6), np.array([0.0, 1.0, 0.0], dtype=np.float32))
-            uv = np.nan_to_num(m.uvs, nan=0.0)
-            idx = m.indices.astype(np.uint32)
-            if math.isfinite(det) and det < 0.0:
-                idx = np.ascontiguousarray(idx.reshape(-1, 3)[:, [0, 2, 1]]).reshape(-1)
-            if comp_idx is not None:
-                dummy_t = np.zeros((len(pos), 4), dtype=np.float32)
-                comps = _split_strict_mesh_components(pos.astype(np.float32), nrm.astype(np.float32), uv.astype(np.float32), dummy_t, idx)
-                if comp_idx >= len(comps):
-                    continue
-                pos, nrm, uv, _, idx = comps[comp_idx]
-            mid_i = max(0, min(len(materials) - 1, int(m.material_id)))
-            by_mat.setdefault(mid_i, []).append((pos.astype(np.float32), nrm.astype(np.float32), uv.astype(np.float32), idx))
-
-        if not by_mat:
-            continue
+        for mid_i, pos_in, nrm, uv, idx in clist:
+            local_pos = pos_in if is_already_local else (pos_in - piv_arr)
+            by_mat.setdefault(mid_i, []).append((local_pos, nrm, uv, idx))
 
         all_p, all_n, all_u, all_i = [], [], [], []
         batches = []
@@ -2050,15 +2393,15 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
             b_start = i_off_local
             b_cnt = 0
             b_pts_chunks = []
-            for pos, nrm, uv, idx in chunks:
-                all_p.append(pos)
-                all_n.append(nrm)
-                all_u.append(uv)
-                all_i.append(idx + np.uint32(v_off_local))
-                b_pts_chunks.append(pos + piv_arr)
-                v_off_local += len(pos)
-                i_off_local += len(idx)
-                b_cnt += len(idx)
+            for pos_l, nrm_l, uv_l, idx_l in chunks:
+                all_p.append(pos_l)
+                all_n.append(nrm_l)
+                all_u.append(uv_l)
+                all_i.append(idx_l + np.uint32(v_off_local))
+                b_pts_chunks.append(pos_l + piv_arr)
+                v_off_local += len(pos_l)
+                i_off_local += len(idx_l)
+                b_cnt += len(idx_l)
             eff_mat = mid_i
             if materials[mid_i].get("light_role"):
                 eff_mat = _validate_batch_light_material(

@@ -325,16 +325,26 @@ def convert_physics(
     out.driver_eyes = parse_vec3_str(car_ini.get("GRAPHICS", {}).get("DRIVEREYES"), (0.33, 1.08, -0.20))
 
     # 2. Suspensions & Wheelbase / Track
-    # Derive fallback wheelbase & tracks from KN5 wheel dummy positions if INI missing
+    # Measure exact 3D wheel hub geometry from KN5 (authoritative visual wheel/brake/suspension reference!)
     kn5_wb = 2.55
     kn5_tf = 1.50
     kn5_tr = 1.50
-    if "WHEEL_LF" in wheel_positions and "WHEEL_LR" in wheel_positions:
-        kn5_wb = max(1.8, abs(wheel_positions["WHEEL_LF"][2] - wheel_positions["WHEEL_LR"][2]))
-    if "WHEEL_LF" in wheel_positions and "WHEEL_RF" in wheel_positions:
-        kn5_tf = max(1.1, abs(wheel_positions["WHEEL_LF"][0] - wheel_positions["WHEEL_RF"][0]))
-    if "WHEEL_LR" in wheel_positions and "WHEEL_RR" in wheel_positions:
-        kn5_tr = max(1.1, abs(wheel_positions["WHEEL_LR"][0] - wheel_positions["WHEEL_RR"][0]))
+    has_kn5_all4 = all(k in wheel_positions for k in ("WHEEL_LF", "WHEEL_RF", "WHEEL_LR", "WHEEL_RR"))
+    if has_kn5_all4:
+        kn5_wlf_z = 0.5 * (float(wheel_positions["WHEEL_LF"][2]) + float(wheel_positions["WHEEL_RF"][2]))
+        kn5_wlr_z = 0.5 * (float(wheel_positions["WHEEL_LR"][2]) + float(wheel_positions["WHEEL_RR"][2]))
+        kn5_wb = max(1.8, abs(kn5_wlf_z - kn5_wlr_z))
+        kn5_tf = max(1.1, abs(float(wheel_positions["WHEEL_LF"][0]) - float(wheel_positions["WHEEL_RF"][0])))
+        kn5_tr = max(1.1, abs(float(wheel_positions["WHEEL_LR"][0]) - float(wheel_positions["WHEEL_RR"][0])))
+    else:
+        kn5_wlf_z = None
+        kn5_wlr_z = None
+        if "WHEEL_LF" in wheel_positions and "WHEEL_LR" in wheel_positions:
+            kn5_wb = max(1.8, abs(wheel_positions["WHEEL_LF"][2] - wheel_positions["WHEEL_LR"][2]))
+        if "WHEEL_LF" in wheel_positions and "WHEEL_RF" in wheel_positions:
+            kn5_tf = max(1.1, abs(wheel_positions["WHEEL_LF"][0] - wheel_positions["WHEEL_RF"][0]))
+        if "WHEEL_LR" in wheel_positions and "WHEEL_RR" in wheel_positions:
+            kn5_tr = max(1.1, abs(wheel_positions["WHEEL_LR"][0] - wheel_positions["WHEEL_RR"][0]))
 
     wb = parse_float_str(susp_ini.get("BASIC", {}).get("WHEELBASE"), kn5_wb)
     cg = parse_float_str(susp_ini.get("BASIC", {}).get("CG_LOCATION"), 0.48)
@@ -351,6 +361,25 @@ def convert_physics(
     wrr_off = parse_float_str(gfx_off.get("WHEEL_RR"), 0.0)
     if wlr_off > 0.0 and wrr_off < 0.0:
         tr += 2.0 * min(0.12, (wlr_off - wrr_off) * 0.5)
+
+    # Sync physics wheel hub X/Z coordinates to 3D exterior.mesh wheel positions whenever AC1 INI diverges > 1.5 cm!
+    # (Fixes ACFL F1 2024 shared suspensions.ini dZ up to 7.7 cm, Ferrari 312T dZr=10.1 cm, GT3/Countach track offsets
+    # so AC EVO in-game wheels, brake discs, calipers, and wishbones align to < 1 mm!)
+    if has_kn5_all4 and kn5_wlf_z is not None and kn5_wlr_z is not None:
+        if abs(wb - kn5_wb) > 0.015:
+            wb = kn5_wb
+        if abs(tf - kn5_tf) > 0.015:
+            tf = kn5_tf
+        if abs(tr - kn5_tr) > 0.015:
+            tr = kn5_tr
+        phys_zf = wb * (1.0 - cg)
+        phys_zr = -wb * cg
+        if max(abs((kn5_wlf_z + g_off[2]) - phys_zf), abs((kn5_wlr_z + g_off[2]) - phys_zr)) > 0.015:
+            new_gz = float(phys_zf - kn5_wlf_z)
+            g_off = (g_off[0], g_off[1], new_gz)
+            out.graphics_offset = g_off
+            _set_v3(cd.bodyMeshOffset.position, g_off)
+
     byf = parse_float_str(susp_ini.get("FRONT", {}).get("BASEY"), -0.20)
     byr = parse_float_str(susp_ini.get("REAR", {}).get("BASEY"), -0.20)
 

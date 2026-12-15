@@ -121,12 +121,13 @@ def _is_plausible_light_geometry(
 
 
 def discover_exterior_lights(
-    car: Ac1CarPackage,
+    car: Optional[Ac1CarPackage],
     kn5: Ac1Kn5,
+    lights_ini_override: Optional[Dict[str, Dict[str, str]]] = None,
 ) -> ExteriorLightDiscovery:
     """Discover all AC1 exterior lights (head, DRL, high, tail, brake, reverse, indicator, rain) + 3D positions."""
     out = ExteriorLightDiscovery()
-    lights_ini = car.get_ini("lights.ini")
+    lights_ini = lights_ini_override if lights_ini_override is not None else (car.get_ini("lights.ini") if car is not None else {})
 
     # Index exterior KN5 meshes: exact leaf name first, guarded parent group second, material name third
     leaf_meshes: Dict[str, List[Tuple[int, np.ndarray, int, str]]] = {}
@@ -246,87 +247,111 @@ def discover_exterior_lights(
         for tok_up, matches in target_entries:
             role_str = f"{su} {tok_up} {sec.get('ROLE', '').upper()}"
             is_explicit_role = is_explicit_sec or any(
-                k in role_str for k in ("HEAD", "TAIL", "BRAKE", "STOP", "REVERSE", "DRL", "RAIN", "FOG", "BLINK", "TURN", "IND", "LOWBEAM", "HIGHBEAM", "GLOW")
+                k in role_str for k in ("HEAD", "TAIL", "BRAKE", "STOP", "REVERSE", "DRL", "RAIN", "FOG", "BLINK", "TURN", "IND", "LOWBEAM", "HIGHBEAM", "GLOW", "DAY_REAR", "DAYLIGHT")
             )
             # Skip dim unlabelled interior button/dial LEDs (COLOR <= 3.0) placed outside COCKPIT_HR
             if eff_peak <= 3.0 and not is_explicit_role:
                 continue
-            if not _is_plausible_light_geometry(matches, tok_up, is_explicit_role=is_explicit_role):
-                continue
 
-            all_pts = np.concatenate([p for _, p, _, _ in matches], axis=0)
-            cx = float(all_pts[:, 0].mean())
-            cz = float(all_pts[:, 2].mean())
-            is_front = cz >= 0.25
-
-            # Check material/color signature (red vs amber vs white)
-            nr, ng, nb = _normalize_light_rgb(eff_col, (1.0, 0.98, 0.94) if is_front else (1.0, 0.02, 0.01))
-            is_amber = (nr > 0.70 and 0.18 <= ng <= 0.72 and nb < 0.28)
-            is_strong_red = (nr > 0.80 and ng < 0.22 and nb < 0.22)
-            is_white_or_blue = (nr > 0.65 and ng > 0.65 and nb > 0.65) or (nb > 0.85 and nr < 0.35 and ng < 0.35)
-
-            if su.startswith("BRAKE_") or any(k in role_str for k in ("BRAKE", "STOP_LIGHT", "STOPLIGHT")):
-                f1, f2 = (0, 255, 0), (0, 0, 0)
-                col = (1.0, 0.03, 0.01) if is_white_or_blue else _normalize_light_rgb(eff_col, (1.0, 0.02, 0.01))
-                rtag = "brake"
-                is_front = False
-                out.has_brake_lights = True
-            elif su.startswith("REVERSE_") or any(k in role_str for k in ("REVERSE", "RETROMARCIA", "BACKLIGHT")):
-                f1, f2 = (0, 0, 0), (0, 255, 0)
-                col = _normalize_light_rgb(eff_col, (1.0, 1.0, 1.0))
-                rtag = "reverse"
-                is_front = False
-                out.has_reverse_lights = True
-            elif su.startswith("BLINKER_") or any(k in role_str for k in ("TURN", "BLINK", "INDICAT", "FRECC", "HAZARD")) or is_amber:
-                f1, f2 = (0, 0, 0), (255, 0, 0)
-                col = _normalize_light_rgb(eff_col, (1.0, 0.32, 0.0))
-                rtag = "ind_f" if is_front else "ind_r"
-                out.has_indicators = True
-            elif is_front:
-                if is_strong_red:
-                    # Front red-colored bumper/side-marker in AC1 -> route as amber front marker/indicator, NEVER red headlights!
-                    f1, f2 = (0, 0, 0), (255, 0, 0)
-                    col = (1.0, 0.35, 0.02)
-                    rtag = "ind_f"
-                    out.has_indicators = True
-                else:
-                    if any(k in role_str for k in ("DRL", "DAYLIGHT", "DAY_LIGHT", "POS_", "POSITION", "PARK")):
-                        f1, f2 = (255, 0, 0), (0, 0, 255)
-                        rtag = "drl"
-                    elif any(k in role_str for k in ("HIGHBEAM", "HIGH_BEAM", "ABBAGL")):
-                        f1, f2 = (0, 0, 255), (0, 0, 0)
-                        rtag = "high"
-                    elif any(k in role_str for k in ("LOWBEAM", "LOW_BEAM", "ANABBAGL")):
-                        f1, f2 = (0, 255, 0), (0, 0, 0)
-                        rtag = "low"
-                    else:
-                        f1, f2 = (0, 255, 255), (0, 0, 0)
-                        rtag = "head"
-                    col = _normalize_light_rgb(eff_col, (1.0, 0.98, 0.94))
-                    out.has_front_lights = True
+            # Handle combined front+rear light meshes (e.g. Ferrari 499P `day_rear` combining front DRLs +
+            # full-width rear LED light bar in one Z-spanning mesh!) by splitting cleanly into __FRONT / __REAR.
+            zone_candidates: List[Tuple[str, np.ndarray, int]] = []
+            if _is_plausible_light_geometry(matches, tok_up, is_explicit_role=is_explicit_role):
+                all_pts = np.concatenate([p for _, p, _, _ in matches], axis=0)
+                zone_candidates.append((tok_up, all_pts, matches[0][0]))
             else:
-                # Rear [LIGHT_*]: distinguish rain/fog/F1 center light vs rear tail light
-                rear_col = (1.0, 0.03, 0.01) if is_white_or_blue else _normalize_light_rgb(eff_col, (1.0, 0.03, 0.01))
-                if su.startswith("FOG_") or any(k in role_str for k in ("RAIN", "FOG", "F1_LIGHT", "REAR_LED")):
-                    f1, f2 = (0, 0, 255), (0, 0, 0)
-                    col = rear_col
-                    rtag = "rain"
-                    out.has_rain_lights = True
-                elif abs(cx) < 0.22 and (all_pts[:, 0].max() - all_pts[:, 0].min()) < 0.35 and not any(
-                    k in role_str for k in ("PLATE", "LICENSE", "TARGA", "THIRD", "3RD", "CENTRAL_BRAKE")
+                total_tris_z = sum(tc for _, _, tc, _ in matches)
+                mat_names_z = [mn for _, _, _, mn in matches]
+                if (
+                    0 < total_tris_z <= 8000
+                    and tok_up not in ("OBJECT", "MESH", "BODY", "CAR", "EXTERIOR", "SKIN", "CHASSIS")
+                    and not (not is_explicit_role and any(bad in tok_up for bad in _NON_LIGHT_NAME_TOKENS))
+                    and not (total_tris_z > 1200 and all(any(bad in mn for bad in _NON_LIGHT_MAT_TOKENS) for mn in mat_names_z))
                 ):
-                    f1, f2 = (0, 0, 255), (0, 0, 0)
-                    col = rear_col
-                    rtag = "rain"
-                    out.has_rain_lights = True
-                else:
-                    f1, f2 = (255, 0, 0), (0, 0, 0)
-                    col = rear_col
-                    rtag = "rear"
-                    out.has_rear_lights = True
+                    all_pts_full = np.concatenate([p for _, p, _, _ in matches], axis=0)
+                    f_pts = all_pts_full[all_pts_full[:, 2] >= 0.25]
+                    r_pts = all_pts_full[all_pts_full[:, 2] <= -0.25]
+                    if len(f_pts) >= 6:
+                        f_sp = f_pts.max(axis=0) - f_pts.min(axis=0)
+                        if float(f_sp[2]) <= 1.30 and float(f_sp[1]) <= 0.78:
+                            zone_candidates.append((f"{tok_up}__FRONT", f_pts, matches[0][0]))
+                    if len(r_pts) >= 6:
+                        r_sp = r_pts.max(axis=0) - r_pts.min(axis=0)
+                        if float(r_sp[2]) <= 1.30 and float(r_sp[1]) <= 0.78:
+                            zone_candidates.append((f"{tok_up}__REAR", r_pts, matches[0][0]))
 
-            mat_id = matches[0][0]
-            _register(tok_up, mat_id, all_pts, f1, f2, col, rtag, is_front)
+            for reg_tok, all_pts, mat_id in zone_candidates:
+                cx = float(all_pts[:, 0].mean())
+                cz = float(all_pts[:, 2].mean())
+                is_front = cz >= 0.25
+
+                # Check material/color signature (red vs amber vs white)
+                nr, ng, nb = _normalize_light_rgb(eff_col, (1.0, 0.98, 0.94) if is_front else (1.0, 0.02, 0.01))
+                is_amber = (nr > 0.70 and 0.18 <= ng <= 0.72 and nb < 0.28)
+                is_strong_red = (nr > 0.80 and ng < 0.22 and nb < 0.22)
+                is_white_or_blue = (nr > 0.65 and ng > 0.65 and nb > 0.65) or (nb > 0.85 and nr < 0.35 and ng < 0.35)
+
+                if su.startswith("BRAKE_") or any(k in role_str for k in ("BRAKE", "STOP_LIGHT", "STOPLIGHT")):
+                    f1, f2 = (0, 255, 0), (0, 0, 0)
+                    col = (1.0, 0.03, 0.01) if is_white_or_blue else _normalize_light_rgb(eff_col, (1.0, 0.02, 0.01))
+                    rtag = "brake"
+                    is_front = False
+                    out.has_brake_lights = True
+                elif su.startswith("REVERSE_") or any(k in role_str for k in ("REVERSE", "RETROMARCIA", "BACKLIGHT")):
+                    f1, f2 = (0, 0, 0), (0, 255, 0)
+                    col = _normalize_light_rgb(eff_col, (1.0, 1.0, 1.0))
+                    rtag = "reverse"
+                    is_front = False
+                    out.has_reverse_lights = True
+                elif su.startswith("BLINKER_") or any(k in role_str for k in ("TURN", "BLINK", "INDICAT", "FRECC", "HAZARD")) or is_amber:
+                    f1, f2 = (0, 0, 0), (255, 0, 0)
+                    col = _normalize_light_rgb(eff_col, (1.0, 0.32, 0.0))
+                    rtag = "ind_f" if is_front else "ind_r"
+                    out.has_indicators = True
+                elif is_front:
+                    if is_strong_red:
+                        # Front red-colored bumper/side-marker in AC1 -> route as amber front marker/indicator, NEVER red headlights!
+                        f1, f2 = (0, 0, 0), (255, 0, 0)
+                        col = (1.0, 0.35, 0.02)
+                        rtag = "ind_f"
+                        out.has_indicators = True
+                    else:
+                        if any(k in role_str for k in ("DRL", "DAYLIGHT", "DAY_LIGHT", "DAY_REAR", "POS_", "POSITION", "PARK")):
+                            f1, f2 = (255, 0, 0), (0, 0, 255)
+                            rtag = "drl"
+                        elif any(k in role_str for k in ("HIGHBEAM", "HIGH_BEAM", "ABBAGL")):
+                            f1, f2 = (0, 0, 255), (0, 0, 0)
+                            rtag = "high"
+                        elif any(k in role_str for k in ("LOWBEAM", "LOW_BEAM", "ANABBAGL")):
+                            f1, f2 = (0, 255, 0), (0, 0, 0)
+                            rtag = "low"
+                        else:
+                            f1, f2 = (0, 255, 255), (0, 0, 0)
+                            rtag = "head"
+                        col = _normalize_light_rgb(eff_col, (1.0, 0.98, 0.94))
+                        out.has_front_lights = True
+                else:
+                    # Rear [LIGHT_*]: distinguish rain/fog/F1 center light vs rear tail light
+                    rear_col = (1.0, 0.03, 0.01) if is_white_or_blue else _normalize_light_rgb(eff_col, (1.0, 0.03, 0.01))
+                    if su.startswith("FOG_") or any(k in role_str for k in ("RAIN", "FOG", "F1_LIGHT", "REAR_LED")):
+                        f1, f2 = (0, 0, 255), (0, 0, 0)
+                        col = rear_col
+                        rtag = "rain"
+                        out.has_rain_lights = True
+                    elif abs(cx) < 0.22 and (all_pts[:, 0].max() - all_pts[:, 0].min()) < 0.35 and not any(
+                        k in role_str for k in ("PLATE", "LICENSE", "TARGA", "THIRD", "3RD", "CENTRAL_BRAKE")
+                    ):
+                        f1, f2 = (0, 0, 255), (0, 0, 0)
+                        col = rear_col
+                        rtag = "rain"
+                        out.has_rain_lights = True
+                    else:
+                        f1, f2 = (255, 0, 0), (0, 0, 0)
+                        col = rear_col
+                        rtag = "rear"
+                        out.has_rear_lights = True
+
+                _register(reg_tok, mat_id, all_pts, f1, f2, col, rtag, is_front)
 
     # 2. Heuristic fallback for cars with missing/partial lights.ini: scan exterior light-named meshes
     if not out.has_front_lights or not out.has_rear_lights:
@@ -374,6 +399,16 @@ def discover_exterior_lights(
                 out.has_front_lights = True
             elif cz < -0.25 and not out.has_rear_lights:
                 _register(tok_up, km.material_id, pts, (255, 0, 0), (0, 0, 0), (1.0, 0.03, 0.01), "rear", False)
+                out.has_rear_lights = True
+
+    # If car only declared [BRAKE_*] rear lamps without a separate [LIGHT_*] rear tail lamp (e.g. Countach),
+    # drive both tail-light (R) and brake-light (G) channels on those meshes so taillights glow with headlights ON!
+    if out.has_brake_lights and not out.has_rear_lights:
+        for spec in out.mesh_specs.values():
+            if not spec.is_front and spec.f1_rgb[1] > 0 and spec.f1_rgb[0] == 0:
+                spec.f1_rgb = (255, spec.f1_rgb[1], spec.f1_rgb[2])
+                if "rear" not in spec.role_tag:
+                    spec.role_tag = f"rear_{spec.role_tag}"
                 out.has_rear_lights = True
 
     def _centroid(chunks: List[np.ndarray]) -> Optional[Tuple[float, float, float]]:

@@ -660,9 +660,15 @@ class TestAc2EvoCore(unittest.TestCase):
                         if mm.baseMaterialPath:
                             self.assertIn(mm.baseMaterialPath.lower(), universe, f"{cname} {ent.path} bad base")
                         if mm.materialType in ("VehicleGlass", "VehicleWindow"):
-                            self.assertAlmostEqual(mm.variables["Reflectance"].asFloat, 0.0, places=3, msg=f"{cname} {ent.path}")
-                            self.assertAlmostEqual(mm.variables["Metalness"].asFloat, 1.0, places=3, msg=f"{cname} {ent.path}")
-                            self.assertIn("windows.material", mm.baseMaterialPath.lower())
+                            if mm.baseMaterialPath:
+                                # Cabin windows inherit Kunos EXT_WINDOWS / INT_WINDOWS with Reflectance=0.0, Metalness=1.0
+                                self.assertAlmostEqual(mm.variables["Reflectance"].asFloat, 0.0, places=3, msg=f"{cname} {ent.path}")
+                                self.assertAlmostEqual(mm.variables["Metalness"].asFloat, 1.0, places=3, msg=f"{cname} {ent.path}")
+                                self.assertIn("windows.material", mm.baseMaterialPath.lower())
+                            else:
+                                # Standalone light cover / lens VehicleGlass (matching Kunos ext_lights_glass*.material!)
+                                self.assertAlmostEqual(mm.variables["Reflectance"].asFloat, 0.5, places=3, msg=f"{cname} {ent.path}")
+                                self.assertGreaterEqual(mm.variables["OpacityOverride"].asFloat, 0.30, msg=f"{cname} {ent.path}")
                         if Path(ent.path).name.lower() in ("mirror_0.material", "mirror_1.material", "mirror_2.material"):
                             self.assertAlmostEqual(mm.variables["Base_Metalness"].asFloat, 1.0, places=3)
                             self.assertAlmostEqual(mm.variables["Base_Roughness"].asFloat, 0.0, places=3)
@@ -1399,6 +1405,148 @@ class TestAc2EvoCore(unittest.TestCase):
                 sp = by_part[pk].get("steer_pivot")
                 self.assertIsNotNone(sp, f"Missing steer_pivot on {pk}")
                 self.assertGreater(abs(piv[0]) - abs(sp[0]), 0.14)
+
+    def test_v0153_ac1_render_light_glass_and_suspension_alignment(self):
+        """Regression guard for v0.15.3 covering Bugs A, B, and C:
+        A) Straight-alpha resize preserves RGB where alpha == 0 (Audi R8 BC7 livery) + AC1 Showroom detail baking & lights.ini.
+        B) Light covers emit standalone Kunos-spec VehicleGlass (Reflectance=0.5, txDiffuse kept), ksBrokenGlass skipped,
+           499P combined day_rear split into __FRONT/__REAR, Countach rear brake promotes taillight.
+        C) LookAt DIR_SUSP_* bones satisfy dot(world_row0, dir) == +1.000, F1 SUSP_ARM_UP/LOW + SUSP_STEER + SUSP_PUSHROD,
+           Shelby Cobra caliper guard (no spinning caliper on DISC_*), 499P Object-18 hub plates unbound from CAR_BODY,
+           and CarData physics wheelbase/track/bodyMeshOffset.z synced within 1.5 cm of 3D exterior.mesh!
+        """
+        import numpy as np
+        from PIL import Image
+        from ac2evo.ac1_reader import Ac1Material, load_ac1_car
+        from ac2evo.lights_converter import discover_exterior_lights
+        from ac2evo.material_converter import classify_ac1_material, convert_materials_and_textures
+        from ac2evo.mesh_converter import _make_lookat_matrix, convert_meshes
+        from ac2evo.showroom import _compute_world_bone_matrices, build_ac1_car_showroom
+        from ac2evo.texture_converter import _resize_rgba_straight
+
+        # A1. Straight-alpha resize MUST preserve RGB where alpha == 0 (fixes Audi R8 black livery!)
+        arr = np.zeros((64, 64, 4), dtype=np.uint8)
+        arr[:, :, 0] = 240
+        arr[:, :, 1] = 20
+        arr[:, :, 2] = 30
+        arr[:, :, 3] = 0  # AC1 detail mask alpha = 0!
+        im_in = Image.fromarray(arr, mode="RGBA")
+        im_out = _resize_rgba_straight(im_in, (32, 32), Image.Resampling.LANCZOS)
+        out_arr = np.asarray(im_out)
+        self.assertGreater(int(out_arr[:, :, 0].mean()), 230, "Straight-alpha resize wiped RGB where A==0!")
+        self.assertLess(int(out_arr[:, :, 3].max()), 5)
+
+        # B1. Material classification checks: skip_damage, light_glass, opaque bm=0 glass
+        m_dmg = Ac1Material(name="EXT_Glass_Damage", shader="ksBrokenGlass", blend_mode=1, alpha_tested=False, depth_mode=0)
+        self.assertEqual(classify_ac1_material(m_dmg), "skip_damage")
+        m_lg = Ac1Material(name="EXT_Headlight_Glass", shader="ksPerPixelReflection", blend_mode=1, alpha_tested=False, depth_mode=0, textures={"txDiffuse": "lights.dds"})
+        self.assertEqual(classify_ac1_material(m_lg), "light_glass")
+        m_op = Ac1Material(name="RSS_RAINLIGHT_GLASS_CHROME", shader="ksPerPixelReflection", blend_mode=0, alpha_tested=False, depth_mode=0)
+        self.assertEqual(classify_ac1_material(m_op), "light")
+        m_fr = Ac1Material(name="EXT_Window_Black", shader="ksPerPixel", blend_mode=0, alpha_tested=False, depth_mode=0)
+        self.assertEqual(classify_ac1_material(m_fr), "gloss_black")
+
+        # C1. LookAt matrix exact +X -> target orientation & right-handed det == +1
+        for o, t in (
+            ((0.65, 0.36, 1.90), (0.16, 0.37, 1.99)),
+            ((-0.65, 0.36, 1.90), (-0.16, 0.37, 1.99)),
+            ((0.17, 0.55, 1.78), (0.65, 0.38, 1.79)),
+        ):
+            lm = _make_lookat_matrix(o, t)
+            self.assertAlmostEqual(float(np.linalg.det(lm[:3, :3])), 1.0, places=5)
+            d = np.array(t) - np.array(o)
+            d /= np.linalg.norm(d)
+            self.assertAlmostEqual(float(np.dot(lm[0, :3], d)), 1.0, places=5)
+
+        env = detect_environment()
+        if not (env.ac1_cars_dir and (env.sdk_editor_exe or env.evo_game_exe)):
+            self.skipTest("AC1 & AC EVO installations required")
+        get_message_class("MeshData", env.sdk_editor_exe or env.evo_game_exe)
+        MeshData = get_message_class("MeshData")
+        CarData = get_message_class("CarData")
+        catalog = OfficialAssetCatalog(env)
+
+        # B2 + C2: Ferrari 499P -> DAY_REAR Z-split + Object-18 hub plates moved off CAR_BODY!
+        p499 = env.ac1_cars_dir / "ac_friends_ferrari_499p_lmh"
+        if p499.is_dir():
+            c499 = load_ac1_car(p499, max_lods=1)
+            try:
+                kn5 = c499.kn5_lods[0][1]
+                el = discover_exterior_lights(c499, kn5)
+                self.assertIn("DAY_REAR__FRONT", el.mesh_specs)
+                self.assertIn("DAY_REAR__REAR", el.mesh_specs)
+                ext_lm = {k: (s.material_id, s.f1_rgb, s.f2_rgb, s.color_rgb, s.role_tag) for k, s in el.mesh_specs.items()}
+                ms = convert_materials_and_textures(
+                    "test_499p_v153", kn5.materials, {k: v.data for k, v in kn5.textures.items()}, c499.skin_textures,
+                    max_tex_dim=128, exterior_light_meshes=ext_lm,
+                )
+                cm = convert_meshes("test_499p_v153", c499.kn5_lods, None, ms)
+                md = MeshData(); md.ParseFromString(cm.files["content\\cars\\test_499p_v153\\meshes\\test_499p_v153_exterior.mesh"])
+                lod0 = md.lods[0]
+                wm = _compute_world_bone_matrices(lod0)
+                wlf = wm["WHEEL_LF"][3, :3]
+                pts = np.asarray(lod0.positions, dtype=np.float32).reshape(-1, 3)
+                vb = np.asarray(lod0.boneIndices, dtype=np.float32).reshape(-1, 4)[:, 0].astype(int)
+                cb = pts[vb == 0]
+                in_w = cb[(np.hypot(cb[:, 1] - wlf[1], cb[:, 2] - wlf[2]) < 0.22) & (np.abs(cb[:, 0] - wlf[0]) < 0.14)]
+                self.assertLess(len(in_w), 40, f"499P Object-18 circular hub plates still stuck on CAR_BODY ({len(in_w)}v)!")
+            finally:
+                c499.cleanup()
+
+        # C3: Shelby Cobra -> calipers under SUSP_* (not spinning on DISC_*!)
+        pcob = env.ac1_cars_dir / "shelby_cobra_427sc"
+        if pcob.is_dir():
+            cc = load_ac1_car(pcob, max_lods=1)
+            try:
+                kn5 = cc.kn5_lods[0][1]
+                ms = convert_materials_and_textures(
+                    "test_cobra", kn5.materials, {k: v.data for k, v in kn5.textures.items()}, cc.skin_textures, max_tex_dim=128
+                )
+                cm = convert_meshes("test_cobra", cc.kn5_lods, None, ms)
+                md = MeshData(); md.ParseFromString(cm.files["content\\cars\\test_cobra\\meshes\\test_cobra_exterior.mesh"])
+                lod0 = md.lods[0]
+                bnames = [b.name for b in lod0.bones]
+                vb = np.asarray(lod0.boneIndices, dtype=np.float32).reshape(-1, 4)[:, 0].astype(int)
+                self.assertGreater(int(np.sum(vb == bnames.index("SUSP_LF"))), 50, "Cobra caliper must be on SUSP_LF, not DISC_LF!")
+            finally:
+                cc.cleanup()
+
+        # C4: ACFL F1 2024 Alpine -> SUSP_STEER + SUSP_PUSHROD + SUSP_ARM_UP/LOW with exact +X -> DIR orientation AND CarData physics sync!
+        palp = env.ac1_cars_dir / "acfl_f1_2024_alpine"
+        if palp.is_dir():
+            with tempfile.TemporaryDirectory() as td:
+                res = convert_ac1_car_to_evo(
+                    palp,
+                    options=ConvertOptions(install_to_mods=False, output_dir=Path(td), max_texture_size=256, max_lods=1, audio_mode="official"),
+                    env=env,
+                    catalog=catalog,
+                )
+                r_mod = KsPkgReader(res.kspkg_path)
+                root = f"content\\cars\\{res.car_id}"
+                md = MeshData(); md.ParseFromString(r_mod.read_bytes(f"{root}\\meshes\\{res.car_id}_exterior.mesh"))
+                cd = CarData(); cd.ParseFromString(r_mod.read_bytes(f"{root}\\data\\CarData.car"))
+                wm = _compute_world_bone_matrices(md.lods[0])
+                for bn in ("SUSP_STEER_LF", "SUSP_STEER_RF", "SUSP_PUSHROD_LF", "SUSP_PUSHROD_RF", "SUSP_ARM_UP_LF", "SUSP_ARM_LOW_LF"):
+                    self.assertIn(bn, wm, f"Alpine missing {bn}")
+                    self.assertIn(f"DIR_{bn}", wm, f"Alpine missing DIR_{bn}")
+                    d = wm[f"DIR_{bn}"][3, :3] - wm[bn][3, :3]
+                    d /= np.linalg.norm(d)
+                    self.assertAlmostEqual(float(np.dot(wm[bn][0, :3], d)), 1.0, places=3, msg=f"{bn} +X not aligned to DIR_{bn}")
+                # Verify physics CarData wheelbase, track & bodyMeshOffset.z match 3D exterior.mesh to < 1.5 cm!
+                wlf = wm["WHEEL_LF"][3, :3]; wlr = wm["WHEEL_LR"][3, :3]
+                bo = cd.bodyMeshOffset.position
+                s = cd.suspensions
+                self.assertLess(abs((wlf[2] + bo.z) - s.wheel_base * (1.0 - s.longitudinal_cg_location)), 0.015)
+                self.assertLess(abs((wlr[2] + bo.z) - (-s.wheel_base * s.longitudinal_cg_location)), 0.015)
+                self.assertLess(abs(abs(wlf[0]) - s.track_front * 0.5), 0.015)
+                self.assertLess(abs(abs(wlr[0]) - s.track_rear * 0.5), 0.015)
+
+        # A2: AC1 Showroom detail baking & lights.ini discovery on Pagani Huayra BC!
+        if (env.ac1_cars_dir / "ks_pagani_huayra_bc").is_dir():
+            sc_ac1 = build_ac1_car_showroom("ks_pagani_huayra_bc", env)
+            self.assertGreater(sc_ac1.manifest["stats"]["light_materials"], 0, "AC1 Showroom must load lights.ini from data.acd!")
+            has_baked = any(k == "ac1_baked" for k, _ in sc_ac1.texture_sources)
+            self.assertTrue(has_baked, "AC1 Showroom must composite useDetail + txDetail via ac1_baked!")
 
 
 if __name__ == "__main__":

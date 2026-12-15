@@ -255,6 +255,70 @@ def _try_parse_direct_bc_dds(raw: bytes, is_srgb: bool) -> Optional[ConvertedTex
     )
 
 
+def _resize_rgba_straight(
+    img: Image.Image,
+    size: Tuple[int, int],
+    resample: Image.Resampling = Image.Resampling.LANCZOS,
+) -> Image.Image:
+    """Resize an RGBA image WITHOUT Pillow's premultiplied-alpha RGB destruction.
+
+    Pillow's RGBA `.resize()`/`.thumbnail()` premultiplies RGB by A before filtering,
+    permanently wiping RGB to (0,0,0) wherever A == 0 (catastrophic for AC1
+    `ksPerPixelMultiMap` textures like Audi R8 `2022_Chassis_P.dds` & `LIGHTS.dds`
+    where A == 0 is the paint detail blend mask, NOT transparency!).
+    """
+    rgba = img.convert("RGBA")
+    if rgba.size == size:
+        return rgba
+    rgb = rgba.convert("RGB").resize(size, resample)
+    a = rgba.getchannel("A").resize(size, resample)
+    out = rgb.convert("RGBA")
+    out.putalpha(a)
+    return out
+
+
+def _thumbnail_rgba_straight(
+    img: Image.Image,
+    max_dim: int,
+    resample: Image.Resampling = Image.Resampling.BILINEAR,
+) -> Image.Image:
+    """Aspect-preserving straight-alpha downscale to fit within (max_dim, max_dim)."""
+    rgba = img.convert("RGBA")
+    w, h = rgba.size
+    if max(w, h) <= max_dim:
+        return rgba
+    scale = max_dim / float(max(w, h))
+    nw = max(1, int(round(w * scale)))
+    nh = max(1, int(round(h * scale)))
+    return _resize_rgba_straight(rgba, (nw, nh), resample=resample)
+
+
+def analyze_ac1_texture_stats(raw_bytes: Optional[bytes]) -> Tuple[Tuple[float, float, float], float, float, float]:
+    """Return ((mean_r, mean_g, mean_b), chroma, median_alpha, max_alpha) in [0..1] for an AC1 texture."""
+    if not raw_bytes:
+        return ((0.5, 0.5, 0.5), 0.0, 1.0, 1.0)
+    try:
+        im = _open_image_fast(raw_bytes, target_max_dim=128).convert("RGBA")
+        if max(im.width, im.height) > 128:
+            im = _thumbnail_rgba_straight(im, 128, Image.Resampling.BILINEAR)
+        arr = np.asarray(im, dtype=np.float32) / 255.0
+        rgb = arr[:, :, :3]
+        a = arr[:, :, 3]
+        # Prefer visible/non-black pixels so UV padding doesn't distort lens color
+        lum = rgb.max(axis=2)
+        vis = lum > 0.04
+        if int(np.count_nonzero(vis)) >= 16:
+            mr = float(rgb[:, :, 0][vis].mean())
+            mg = float(rgb[:, :, 1][vis].mean())
+            mb = float(rgb[:, :, 2][vis].mean())
+        else:
+            mr, mg, mb = float(rgb[:, :, 0].mean()), float(rgb[:, :, 1].mean()), float(rgb[:, :, 2].mean())
+        chroma = float(max(mr, mg, mb) - min(mr, mg, mb))
+        return ((mr, mg, mb), chroma, float(np.median(a)), float(a.max()))
+    except Exception:
+        return ((0.5, 0.5, 0.5), 0.0, 1.0, 1.0)
+
+
 def image_to_evo_texture(
     img: Image.Image,
     is_srgb: bool = True,
@@ -267,7 +331,7 @@ def image_to_evo_texture(
     tw = _next_pow2_clamped(rgba.width, max_dim=max_dim)
     th = _next_pow2_clamped(rgba.height, max_dim=max_dim)
     if (tw, th) != rgba.size:
-        rgba = rgba.resize((tw, th), Image.Resampling.LANCZOS)
+        rgba = _resize_rgba_straight(rgba, (tw, th), Image.Resampling.LANCZOS)
 
     mips: List[np.ndarray] = []
     cur = rgba
@@ -280,7 +344,7 @@ def image_to_evo_texture(
             break
         nw = max(1, cur.width // 2)
         nh = max(1, cur.height // 2)
-        cur = cur.resize((nw, nh), Image.Resampling.BOX)
+        cur = _resize_rgba_straight(cur, (nw, nh), Image.Resampling.BOX)
 
     evo_fmt = PIXEL_FORMAT_B8G8R8A8_UNORM_SRGB if is_srgb else PIXEL_FORMAT_B8G8R8A8_UNORM
     mips_bytes, tiling = _tile_rgba_or_bgra_mips(mips, evo_fmt)
@@ -517,32 +581,29 @@ def is_flat_normal_map(raw_bytes: bytes) -> bool:
     return False
 
 
-def bake_ac1_detail_albedo(
+def bake_ac1_detail_albedo_image(
     diff_raw: bytes,
     detail_raw: bytes,
     max_dim: int = 1024,
     is_paint: bool = False,
-    source_name: str = "",
     rgb_scale: float = 1.0,
-) -> ConvertedTexture:
-    """Composite AC1 txDiffuse + txDetail using AC1 ksPerPixelMultiMap blending:
+) -> Optional[Image.Image]:
+    """Composite AC1 txDiffuse + txDetail into a straight-alpha PIL RGBA Image using AC1 ksPerPixelMultiMap:
       final_rgb = lerp(diff_rgb * detail_rgb, diff_rgb, diff_alpha)
-    For car paint (where txDiffuse is typically a greyscale AO map with alpha=0 and
-    txDetail holds the skin paint color like metal_detail.dds), normalize the AO peak
-    so sunlit panels reach true paint saturation while panel seams stay shaded.
+    Shared by both AC EVO material conversion and native AC1 3D Showroom preview.
     """
     try:
         d_img = _open_image_fast(diff_raw, target_max_dim=max_dim).convert("RGBA")
         det_img = _open_image_fast(detail_raw, target_max_dim=128).convert("RGBA")
         if det_img.width > 128 or det_img.height > 128:
-            det_img = det_img.resize((128, 128), Image.Resampling.BILINEAR)
+            det_img = _thumbnail_rgba_straight(det_img, 128, Image.Resampling.BILINEAR)
     except Exception:
-        return convert_raw_texture(diff_raw, is_srgb=True, max_dim=max_dim, source_name=source_name)
+        return None
 
     tw = _next_pow2_clamped(d_img.width, max_dim=max_dim)
     th = _next_pow2_clamped(d_img.height, max_dim=max_dim)
     if (tw, th) != d_img.size:
-        d_img = d_img.resize((tw, th), Image.Resampling.LANCZOS)
+        d_img = _resize_rgba_straight(d_img, (tw, th), Image.Resampling.LANCZOS)
 
     d_arr = np.asarray(d_img, dtype=np.float32) / 255.0
     det_arr = np.asarray(det_img, dtype=np.float32) / 255.0
@@ -554,9 +615,14 @@ def bake_ac1_detail_albedo(
 
     if is_paint:
         # Normalize AO map so bright panels preserve full skin paint color (e.g. Rosso Corsa red)
+        # Skip gain boost if diff_rgb already contains a full-color multi-tone racing livery!
+        chroma_d = float(np.abs(diff_rgb[:, :, 0] - diff_rgb[:, :, 1]).mean() + np.abs(diff_rgb[:, :, 1] - diff_rgb[:, :, 2]).mean())
         p95 = float(np.percentile(diff_rgb.max(axis=2), 95))
-        ao_gain = (1.0 / max(0.55, p95)) if p95 > 0.15 else 1.0
-        ao_rgb = np.clip(diff_rgb * min(ao_gain, 1.85), 0.0, 1.0)
+        if chroma_d < 0.08 and p95 > 0.15:
+            ao_gain = 1.0 / max(0.55, p95)
+            ao_rgb = np.clip(diff_rgb * min(ao_gain, 1.85), 0.0, 1.0)
+        else:
+            ao_rgb = diff_rgb
         tinted = ao_rgb * det_mean[None, None, :]
         out_rgb = tinted * (1.0 - diff_a) + diff_rgb * diff_a
         out_a = np.ones_like(diff_a)
@@ -587,7 +653,23 @@ def bake_ac1_detail_albedo(
     rgba_u8 = np.concatenate(
         [np.clip(out_rgb * 255.0, 0, 255), np.clip(out_a * 255.0, 0, 255)], axis=-1
     ).astype(np.uint8)
-    out_img = Image.fromarray(rgba_u8, mode="RGBA")
+    return Image.fromarray(rgba_u8, mode="RGBA")
+
+
+def bake_ac1_detail_albedo(
+    diff_raw: bytes,
+    detail_raw: bytes,
+    max_dim: int = 1024,
+    is_paint: bool = False,
+    source_name: str = "",
+    rgb_scale: float = 1.0,
+) -> ConvertedTexture:
+    """Composite AC1 txDiffuse + txDetail into an AC EVO sRGB texture."""
+    out_img = bake_ac1_detail_albedo_image(
+        diff_raw, detail_raw, max_dim=max_dim, is_paint=is_paint, rgb_scale=rgb_scale
+    )
+    if out_img is None:
+        return convert_raw_texture(diff_raw, is_srgb=True, max_dim=max_dim, source_name=source_name, rgb_scale=rgb_scale)
     return image_to_evo_texture(out_img, is_srgb=True, max_dim=max_dim, generate_mips=True, source_name=source_name)
 
 

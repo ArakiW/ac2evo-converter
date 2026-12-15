@@ -10,6 +10,7 @@ from .ac1_reader import Ac1Material
 from .proto_loader import get_message_class
 from .texture_converter import (
     ConvertedTexture,
+    analyze_ac1_texture_stats,
     bake_ac1_detail_albedo,
     convert_raw_texture,
     extract_alpha_mask_texture,
@@ -96,34 +97,66 @@ def classify_ac1_material(mat: Ac1Material) -> str:
     """Classify an AC1 material into a semantic EVO role."""
     sh = mat.shader.lower()
     nm = mat.name.lower()
+    txd_low = (mat.textures.get("txDiffuse") or "").lower()
+
+    # AC1 ksBrokenGlass / DAMAGE_GLASS is a cracked-windshield damage overlay (hidden at 0 damage).
+    # Skipping it prevents duplicate double-glass shells & z-fighting across 17+ AC1 cars.
+    if "brokenglass" in sh or "damage_glass" in nm or "damageglass" in nm:
+        return "skip_damage"
     if "mirro" in nm or "mirror" in sh:
         return "mirror"
-    # Opaque black glass frit/ceramic trim (e.g. BlackGlass, EXT_Glass_Black with blend_mode==0)
-    # must stay opaque glossy black rather than becoming transparent glass!
-    is_black_glass_frit = (
-        mat.blend_mode == 0
-        and not mat.alpha_tested
-        and "windscreen" not in sh
-        and any(k in nm for k in ("blackglass", "glass_black", "black_glass", "darkglass"))
+
+    # Window decals / sunstrip banners / alpha-tested stickers (e.g. stickers_windows, INT_Window_Banner)
+    # must stay textured decals, NEVER stripped into blank colorless window glass!
+    is_glass_decal = (
+        any(k in nm for k in ("sticker", "banner", "decal", "label", "logo"))
+        or (mat.alpha_tested and "windscreen" not in sh)
     )
-    if is_black_glass_frit:
+    if is_glass_decal and any(k in nm for k in ("glass", "window", "windscreen", "windshield")):
+        return "generic"
+
+    # Opaque materials (blend_mode == 0, non-alpha-tested, non-ksWindscreen) are NEVER transparent glass in AC1!
+    # Protects opaque light housings (RSS_RAINLIGHT_GLASS_CHROME, lights_lined_glass), window frames
+    # (supra_exterior_window_frame), and ceramic black window borders (BlackGlass, EXT_GLASS_MASK, EXT_Window_Black).
+    is_opaque_non_windscreen = (mat.blend_mode == 0 and not mat.alpha_tested and "windscreen" not in sh)
+    if is_opaque_non_windscreen and any(k in nm for k in ("glass", "window", "windshield", "lens")):
+        if any(k in nm for k in ("light", "lamp", "lens", "head", "tail", "brake", "rain", "blink", "bilnk", "indic")):
+            return "light"
+        if any(k in nm for k in ("frame", "plastic", "trim", "pillar", "rubber")):
+            return "generic"
         return "gloss_black"
+
+    # Transparent light covers & colored lenses (headlight glass, fluted covers, red taillight covers,
+    # amber blinkers, reverse lenses) -> dedicated `light_glass` matching official Kunos ext_lights_glass*.material!
+    is_int_glass = (
+        "windscreen" in sh
+        or (any(k in nm for k in ("int_", "interior", "gauge", "cluster", "dial", "windscreen_in"))
+            and "internal_lightglass" not in nm)
+    )
+    has_light_kw = any(
+        k in nm
+        for k in (
+            "lightglass", "light_glass", "lights_glass", "glass_light", "glass_tail",
+            "glass_blink", "glass_bilnk", "glass_head", "glass_rear", "reverse_glass",
+            "frontlens", "lens", "window_light", "lightcover", "light_cover",
+            "lights_alfa", "lights_alpha", "rainlight_glass", "headlight_glass",
+            "headlights_glass", "taillight_glass", "glasslights", "glass_lights",
+        )
+    ) or ("glass" in nm and any(k in txd_low for k in ("light", "lamp", "lens", "indicator", "tail", "head")))
+    if mat.blend_mode == 1 and has_light_kw and not is_int_glass:
+        return "light_glass"
+
     if (
         "windscreen" in sh
-        or "brokenglass" in sh
         or "glass" in nm
         or "window" in nm
         or "windshield" in nm
-        or (mat.blend_mode == 1 and any(k in nm for k in ("glass", "lens", "vis", "clear", "tint")))
+        or (mat.blend_mode == 1 and any(k in nm for k in ("vis", "clear", "tint")))
     ):
-        is_int_glass = (
-            "windscreen" in sh
-            or any(k in nm for k in ("int_", "interior", "gauge", "cluster", "windscreen_in"))
-        )
         return "glass_int" if is_int_glass else "glass_ext"
     if any(k in sh for k in ("tyre", "tire")) or any(k in nm for k in ("tyre", "tire", "sidewall", "tread")):
         return "tyre"
-    if "brakedisc" in sh or "brake_disc" in nm or "disc" in nm or "rotor" in nm:
+    if "brakedisc" in sh or "brake_disc" in nm or "brake_disk" in nm or "disc" in nm or "rotor" in nm:
         return "disc"
     if any(k in nm for k in ("caliper", "brembo")):
         return "caliper"
@@ -432,6 +465,11 @@ def convert_materials_and_textures(
     for mat_idx, amat in enumerate(ac1_materials):
         cat = classify_ac1_material(amat)
 
+        # Skip AC1 ksBrokenGlass / DAMAGE_GLASS damage overlays completely
+        if cat == "skip_damage":
+            out.mat_map[mat_idx] = ("SKIP_DAMAGE", "", "skip_damage")
+            continue
+
         # Official Kunos mirror_0/1/2 materials (mesh_converter routes center/left/right meshes to MIRROR_0/1/2)
         if cat == "mirror":
             mirror_mat_pkg = _ensure_mirror_materials()
@@ -476,7 +514,108 @@ def convert_materials_and_textures(
         fresnel_max = amat.get_float("fresnelMaxLevel", 0.3)
         use_detail = amat.get_float("useDetail", 0.0) >= 0.5
 
-        if cat in ("glass_ext", "glass_int"):
+        if cat == "light_glass":
+            # Official Kunos light cover / lens VehicleGlass (verified against ks_ferrari_296_gt3 &
+            # ks_alfa_romeo_giulia_gtam ext_lights_glass*.material):
+            # - Standalone VehicleGlass (baseMaterialPath="") — NEVER inherits EXT_WINDOWS.material!
+            # - Preserves txDiffuse (color/fluted pattern/red/amber lens) & NormalMap (optic ridges)!
+            # - Uses Reflectance=0.5 & realistic OpacityOverride (0.35 clear, 0.45..0.72 colored) so
+            #   headlight covers & taillight housings stay crisp, glossy, and visible instead of disappearing!
+            msg.materialType = "VehicleGlass"
+            msg.baseMaterialPath = ""
+            msg.blendMode = BLEND_ALPHA_BLEND
+            msg.depthMode = 0
+            msg.cullMode = CULL_FRONT
+
+            is_null_d = tx_diff.lower().replace("/", "\\").split("\\")[-1] in ("", "null.dds", "null.png")
+            diff_raw = None if is_null_d else lookup_raw(tx_diff)
+            (mr, mg, mb), chroma, med_a, _max_a = analyze_ac1_texture_stats(diff_raw)
+            nm_low = amat.name.lower()
+            is_colored_lens = (
+                chroma >= 0.14
+                or any(k in nm_low for k in ("red", "tail", "rear", "blink", "bilnk", "amber", "orange", "yellow", "alfa", "alpha"))
+            )
+            diff_pkg = ensure_texture(tx_diff, is_srgb=True) if (diff_raw is not None and (mr + mg + mb) > 0.08) else None
+            norm_raw = lookup_raw(tx_norm)
+            norm_pkg = None if (norm_raw is None or is_flat_normal_map(norm_raw)) else ensure_texture(tx_norm, is_srgb=False)
+
+            if is_colored_lens:
+                # Translucent red/amber/textured lens: clearly visible OFF, lets VehicleLight reflectors shine through ON!
+                opacity = max(0.45, min(0.72, med_a if med_a < 0.90 else 0.52))
+                metal_v = 0.45
+                rough_v = 0.12
+                if diff_pkg:
+                    bc_rgba = (0.55, 0.55, 0.55, 0.471)
+                else:
+                    bc_rgba = (max(0.15, mr), max(0.06, mg), max(0.06, mb), 0.55)
+            else:
+                # Clear / fluted headlight cover matching Kunos ext_lights_glass.material (OpacityOverride=0.35)
+                opacity = 0.35
+                metal_v = 1.0
+                rough_v = 0.0
+                bc_rgba = (0.352, 0.352, 0.352, 0.471)
+
+            _set_var_float(msg, "blendMode", 1.0)
+            _set_var_float(msg, "cullMode", 0.0)
+            _set_var_float(msg, "AmbientOcclusion", 1.0)
+            _set_var_float(msg, "Base_AmbientOcclusion", 1.0)
+            _set_var_float(msg, "Anisotropy", 0.0)
+            _set_var_float(msg, "Gloss", 1.0)
+            _set_var_float(msg, "EdgeThickness", 1.2)
+            _set_var_float(msg, "Iridescence_Mask", 0.35)
+            _set_var_float(msg, "Iridescence_Thickness", 1.0)
+            _set_var_float(msg, "R_0", 0.0)
+            _set_var_float(msg, "R_1", 1.0)
+            _set_var_float(msg, "Reflectance", 0.5)
+            _set_var_float(msg, "Roughness", rough_v)
+            _set_var_float(msg, "Metalness", metal_v)
+            _set_var_float(msg, "MicroShadows", 0.5)
+            _set_var_float(msg, "NormalScale", 1.0)
+            _set_var_float(msg, "SecondSpecularLobe_Reflectance", 0.5)
+            _set_var_float(msg, "SecondSpecularLobe_Intensity", 0.0)
+            _set_var_vec4(msg, "Basecolor", *bc_rgba)
+            _set_var_vec4(msg, "Base_Basecolor", 0.417, 0.417, 0.417, 0.0)
+            _set_var_vec4(msg, "ksBaseColor", 0.502, 0.502, 0.502, 1.0)
+            _set_var_float(msg, "OpacityOverride", opacity)
+            _set_var_float(msg, "UseOpacityOverride", 1.0)
+            _set_var_float(msg, "ksTransparancy", 1.0)
+            _set_var_float(msg, "ksRoughness", 0.0)
+            _set_var_float(msg, "ksMetalness", 0.0)
+            _set_var_float(msg, "ksNormalScale", 1.0)
+            _set_var_float(msg, "ksF0Percentage", 1.0)
+            _set_var_float(msg, "Refraction_HasOpacityMap", 0.0)
+            _set_var_float(msg, "Refraction_Transmission", 0.0)
+            _set_var_float(msg, "Refraction_Opacity", 0.0)
+            _set_var_float(msg, "Refraction_Roughness", 0.0)
+            _set_var_vec2(msg, "UVscale", 1.0, 1.0)
+            _set_var_vec4(msg, "DaylightColor", 1.0, 1.0, 1.0, 0.0)
+            _set_var_vec4(msg, "LowBeamColor", 1.0, 1.0, 1.0, 0.0)
+            _set_var_vec4(msg, "HighBeamColor", 1.0, 1.0, 1.0, 0.0)
+            _set_var_vec4(msg, "RearLightColor", 1.0, 0.02, 0.01, 0.0)
+            _set_var_vec4(msg, "BrakeLightColor", 1.0, 0.02, 0.01, 0.0)
+            _set_var_vec4(msg, "RainFogLightColor", 1.0, 0.02, 0.01, 0.0)
+            _set_var_vec4(msg, "ReverseLightColor", 1.0, 1.0, 1.0, 0.0)
+            _set_var_vec4(msg, "FrontIndicatorColor", 1.0, 0.305, 0.0, 0.0)
+            _set_var_vec4(msg, "RearIndicatorColor", 1.0, 0.305, 0.0, 0.0)
+            _set_res(msg, "Base_BaseColorMap", r"editor\textures\default_material\albedo2.texture")
+            _set_res(msg, "Base_NormalMap", r"editor\textures\default_material\normal.texture")
+            _set_res(msg, "Base_RoughnessMap", r"editor\textures\default_material\roughness.texture")
+            _set_res(msg, "txRoughness", r"editor\textures\default_material\roughness2.texture")
+            if diff_pkg:
+                _set_res(msg, "txDiffuse", diff_pkg)
+                _set_var_float(msg, "HasBaseColorMap", 1.0)
+                _set_var_float(msg, "ksHasBaseColorMap", 1.0)
+            else:
+                _set_var_float(msg, "HasBaseColorMap", 0.0)
+                _set_var_float(msg, "ksHasBaseColorMap", 0.0)
+            if norm_pkg:
+                _set_res(msg, "NormalMap", norm_pkg)
+                _set_var_float(msg, "HasNormalMap", 1.0)
+                _set_var_float(msg, "ksHasNormalMap", 1.0)
+            else:
+                _set_var_float(msg, "HasNormalMap", 0.0)
+                _set_var_float(msg, "ksHasNormalMap", 0.0)
+        elif cat in ("glass_ext", "glass_int"):
             # Official Kunos VehicleGlass / VehicleWindow inheriting common_assets EXT_WINDOWS / INT_WINDOWS.
             # Critical PBR invariant verified in content.kspkg: Reflectance=0.0, Metalness=1.0, Roughness=0.0,
             # SecondSpecularLobe_Intensity=0.0, Refraction_Transmission=0.0 (fixing inverted/muddy reflections!).
@@ -874,14 +1013,23 @@ def convert_materials_and_textures(
 
             orig_bytes = out.material_files.get(orig_mat_pkg)
             vlm = MatMsg()
-            if orig_bytes and orig_cat not in ("glass_ext", "glass_int"):
+            if orig_bytes and orig_cat not in ("glass_ext", "glass_int", "light_glass"):
                 vlm.ParseFromString(orig_bytes)
             else:
                 _set_res(vlm, "txDiffuse", r"editor\textures\default_material\albedo2.texture")
                 _set_res(vlm, "txRoughness", r"editor\textures\default_material\roughness2.texture")
                 _set_res(vlm, "RoughnessMap", r"editor\textures\default_material\roughness2.texture")
-                _set_var_float(vlm, "Base_HasBaseColorMap", 0.0)
-                _set_var_vec4(vlm, "Base_Basecolor", 0.35, 0.35, 0.35, 1.0)
+                amat_l = ac1_materials[mat_idx]
+                txd_l = amat_l.textures.get("txDiffuse") or ""
+                diff_l_pkg = ensure_texture(txd_l, is_srgb=True) if txd_l and txd_l.lower() not in ("null.dds", "null.png") else None
+                if diff_l_pkg:
+                    _set_res(vlm, "Base_BaseColorMap", diff_l_pkg)
+                    _set_res(vlm, "txDiffuse", diff_l_pkg)
+                    _set_var_float(vlm, "Base_HasBaseColorMap", 1.0)
+                    _set_var_vec4(vlm, "Base_Basecolor", 1.0, 1.0, 1.0, 1.0)
+                else:
+                    _set_var_float(vlm, "Base_HasBaseColorMap", 0.0)
+                    _set_var_vec4(vlm, "Base_Basecolor", 0.35, 0.35, 0.35, 1.0)
                 _set_var_float(vlm, "Base_Roughness", 0.14)
                 _set_var_float(vlm, "Base_Metalness", 0.25)
                 _set_var_float(vlm, "Base_ClearCoat", 0.90)
@@ -895,6 +1043,11 @@ def convert_materials_and_textures(
             vlm.blendMode = BLEND_OPAQUE
             vlm.depthMode = 0
             vlm.cullMode = CULL_FRONT
+
+            # Never carry over alpha opacity maps onto opaque VehicleLight (prevents disappearing lamps!)
+            _set_var_float(vlm, "Base_HasOpacityMap", 0.0)
+            if "Base_OpacityMap" in vlm.resources:
+                del vlm.resources["Base_OpacityMap"]
 
             f1_tex = _ensure_func_mask_tex(f1_rgb)
             f2_tex = _ensure_func_mask_tex(f2_rgb)

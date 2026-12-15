@@ -209,17 +209,26 @@ void main() {
     }
 
     if (uAlphaMode == 2) {
-        // Physically balanced crystal-clear automotive glass: low straight-on tint so cockpit interior
+        // Physically balanced crystal-clear automotive cabin glass: low straight-on tint so cockpit interior
         // stays crisp & readable, with realistic Fresnel studio softbox reflection at grazing angles.
         float fr = 0.03 + 0.97 * pow(1.0 - NdotV, 4.4);
         vec3 glassRefl = sampleStudioEnv(R, 0.05) * fr * 0.56;
         col = albedo * 0.22 + glassRefl + Lo * 0.14;
         alpha = clamp(uColor.a * tex.a + fr * 0.28, 0.05, 0.68);
+    } else if (uAlphaMode == 3) {
+        // Textured / colored light lens covers, fluted headlight glass & transparent decals:
+        // preserve full PBR color/specular + realistic clearcoat Fresnel reflection without milky zero-alpha fog!
+        float baseA = uColor.a * tex.a;
+        if (baseA < 0.015 && uClearcoat < 0.25) discard;
+        float fr = 0.04 + 0.96 * pow(1.0 - NdotV, 4.2);
+        vec3 lensRefl = sampleStudioEnv(R, 0.06) * fr * (0.48 * max(uClearcoat, 0.35));
+        col = col + lensRefl;
+        alpha = clamp(baseA + fr * 0.24 * max(uClearcoat, 0.0), 0.02, 0.94);
     }
 
     col = acesToneMap(col);
     col = pow(col, vec3(1.0 / 2.2));
-    fragColor = vec4(col, uAlphaMode == 2 ? alpha : 1.0);
+    fragColor = vec4(col, (uAlphaMode == 2 || uAlphaMode == 3) ? alpha : 1.0);
 }
 """
 
@@ -1023,7 +1032,8 @@ class CarShowroomGLWidget(QOpenGLWidget):
                 for bt in gm["batches"]:
                     mat_idx = bt["mat_idx"]
                     mat = mats[mat_idx]
-                    is_blend = mat["alpha_mode"] == "blend"
+                    amode = mat["alpha_mode"]
+                    is_blend = amode in ("blend", "blend_pbr")
                     if (p_idx == 0 and is_blend) or (p_idx == 1 and not is_blend):
                         continue
 
@@ -1037,7 +1047,7 @@ class CarShowroomGLWidget(QOpenGLWidget):
                     GL.glUniform2f(self._loc_car["uUvScale"], float(uvs[0]), float(uvs[1]))
                     GL.glUniform1i(
                         self._loc_car["uAlphaMode"],
-                        2 if is_blend else (1 if mat["alpha_mode"] == "mask" else 0),
+                        3 if amode == "blend_pbr" else (2 if amode == "blend" else (1 if amode == "mask" else 0)),
                     )
                     GL.glUniform1f(self._loc_car["uLightRole"], self._ROLE_MAP.get(mat.get("light_role", ""), 0.0))
                     GL.glUniform3f(self._loc_car["uLightColor"], float(lc[0]), float(lc[1]), float(lc[2]))

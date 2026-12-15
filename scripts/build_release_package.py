@@ -8,7 +8,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-VERSION = "0.15.2"
+VERSION = "0.15.3"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ICO_PATH = REPO_ROOT / "ac2evo" / "assets" / "ac2evo.ico"
 ENTRY_SCRIPT = REPO_ROOT / "scripts" / "ac2evo_entry.py"

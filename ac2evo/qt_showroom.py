@@ -340,23 +340,104 @@ def _mat4_look_at(eye: np.ndarray, target: np.ndarray, up: np.ndarray) -> np.nda
     return m
 
 
+def _rot3_rodrigues(axis: Tuple[float, float, float], angle_rad: float) -> np.ndarray:
+    if abs(angle_rad) < 1e-8:
+        return np.eye(3, dtype=np.float64)
+    u = np.asarray(axis, dtype=np.float64)
+    n = float(np.linalg.norm(u))
+    if n < 1e-8:
+        return np.eye(3, dtype=np.float64)
+    u = u / n
+    c, s = math.cos(angle_rad), math.sin(angle_rad)
+    t = 1.0 - c
+    ux, uy, uz = float(u[0]), float(u[1]), float(u[2])
+    return np.array(
+        [
+            [t * ux * ux + c, t * ux * uy - s * uz, t * ux * uz + s * uy],
+            [t * ux * uy + s * uz, t * uy * uy + c, t * uy * uz - s * ux],
+            [t * ux * uz - s * uy, t * uy * uz + s * ux, t * uz * uz + c],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _rot3_vec_to_vec(v0: np.ndarray, v1: np.ndarray) -> np.ndarray:
+    a = np.asarray(v0, dtype=np.float64)
+    na = float(np.linalg.norm(a))
+    b = np.asarray(v1, dtype=np.float64)
+    nb = float(np.linalg.norm(b))
+    if na < 1e-8 or nb < 1e-8:
+        return np.eye(3, dtype=np.float64)
+    a = a / na
+    b = b / nb
+    dot = float(np.clip(np.dot(a, b), -1.0, 1.0))
+    if dot > 0.999999:
+        return np.eye(3, dtype=np.float64)
+    ax = np.cross(a, b)
+    if float(np.linalg.norm(ax)) < 1e-7:
+        ref = np.array([0.0, 1.0, 0.0]) if abs(a[1]) < 0.9 else np.array([1.0, 0.0, 0.0])
+        ax = np.cross(a, ref)
+    return _rot3_rodrigues((float(ax[0]), float(ax[1]), float(ax[2])), math.acos(dot))
+
+
 def _mat4_wheel(
     pivot: Tuple[float, float, float],
     steer_rad: float,
     spin_rad: float,
     steer_pivot: Optional[Tuple[float, float, float]] = None,
+    steer_axis: Optional[Tuple[float, float, float]] = None,
 ) -> np.ndarray:
-    cy, sy = math.cos(steer_rad), math.sin(steer_rad)
     cx, sx = math.cos(spin_rad), math.sin(spin_rad)
     sp = steer_pivot if steer_pivot is not None else pivot
-    ox = pivot[0] - sp[0]
-    oy = pivot[1] - sp[1]
-    oz = pivot[2] - sp[2]
-    # Row-major 2-level kingpin kinematics: T(steer_pivot) @ Ry(steer) @ T(pivot - steer_pivot) @ Rx(spin)
+    sa = steer_axis if steer_axis is not None else (0.0, 1.0, 0.0)
+    # Row-major 3D kingpin kinematics: T(steer_pivot) @ R_rodrigues(steer_axis, steer) @ T(pivot - steer_pivot) @ Rx(spin)
+    r_kp = _rot3_rodrigues(sa, steer_rad)
+    r_sp = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=np.float64)
+    r_tot = r_kp @ r_sp
+    off = np.array([pivot[0] - sp[0], pivot[1] - sp[1], pivot[2] - sp[2]], dtype=np.float64)
+    t = np.asarray(sp, dtype=np.float64) + r_kp @ off
     m = np.eye(4, dtype=np.float32)
-    m[0, 0] = cy;   m[0, 1] = sy * sx; m[0, 2] = sy * cx; m[0, 3] = sp[0] + cy * ox + sy * oz
-    m[1, 0] = 0.0;  m[1, 1] = cx;      m[1, 2] = -sx;     m[1, 3] = sp[1] + oy
-    m[2, 0] = -sy;  m[2, 1] = cy * sx; m[2, 2] = cy * cx; m[2, 3] = sp[2] - sy * ox + cy * oz
+    m[:3, :3] = r_tot.astype(np.float32)
+    m[:3, 3] = t.astype(np.float32)
+    return m
+
+
+def _mat4_susp_link(link: Dict[str, Any], steer_rad: float) -> np.ndarray:
+    """Solve real-time 2-point suspension linkage kinematics (steering tie-rod/track-rod or pushrod/pull-rod).
+
+    Keeps the outer balljoint 0.0 mm locked to the steering upright `p_out(theta)` and the inner
+    end 0.0 mm anchored inside the chassis rack boot / rocker `p_in0`, using pure axial telescopic
+    extension strictly along the rod axis (preserving exact cross-section diameter with zero distortion).
+    Link mesh vertices are packed relative to `pivot = p_out`.
+    """
+    sp = np.asarray(link["steer_pivot"], dtype=np.float64)
+    sa = tuple(link.get("steer_axis") or (0.0, 1.0, 0.0))
+    p_out0 = np.asarray(link["p_out"], dtype=np.float64)
+    p_in0 = np.asarray(link["p_in"], dtype=np.float64)
+
+    r_kp = _rot3_rodrigues(sa, steer_rad)
+    p_out = sp + r_kp @ (p_out0 - sp)
+    v0 = p_out0 - p_in0
+    l0 = float(np.linalg.norm(v0))
+    if l0 < 1e-4:
+        m = np.eye(4, dtype=np.float32)
+        m[:3, 3] = p_out.astype(np.float32)
+        return m
+
+    v1 = p_out - p_in0
+    l1 = float(np.linalg.norm(v1))
+    if l1 < 1e-4:
+        m = np.eye(4, dtype=np.float32)
+        m[:3, 3] = p_out.astype(np.float32)
+        return m
+    r_link = _rot3_vec_to_vec(v0, v1)
+    d1 = v1 / l1
+    s_ax = max(0.80, min(1.22, l1 / l0))
+    # Pure axial telescopic slide along d1 (outer = p_out(theta), inner = p_in0, cross-section = 1.0x rigid!)
+    s_mat = np.eye(3, dtype=np.float64) + (s_ax - 1.0) * np.outer(d1, d1)
+    m = np.eye(4, dtype=np.float32)
+    m[:3, :3] = (s_mat @ r_link).astype(np.float32)
+    m[:3, 3] = p_out.astype(np.float32)
     return m
 
 
@@ -673,6 +754,8 @@ class CarShowroomGLWidget(QOpenGLWidget):
                     "part": md["part"],
                     "pivot": tuple(md["pivot"]),
                     "steer_pivot": tuple(md.get("steer_pivot") or md["pivot"]),
+                    "steer_axis": tuple(md.get("steer_axis") or (0.0, 1.0, 0.0)),
+                    "susp_link": md.get("susp_link"),
                     "vao": vao,
                     "vbo": vbo,
                     "ibo": ibo,
@@ -834,16 +917,20 @@ class CarShowroomGLWidget(QOpenGLWidget):
 
     def _model_for(self, gm: Dict[str, Any]) -> np.ndarray:
         part = gm["part"]
+        if gm.get("susp_link") is not None:
+            return _mat4_susp_link(gm["susp_link"], math.radians(self.steer_deg))
         if part.startswith("wheel_") or part.startswith("disc_"):
             is_front = part.endswith("_lf") or part.endswith("_rf")
             steer = math.radians(self.steer_deg) if is_front else 0.0
             sp = gm.get("steer_pivot") if is_front else None
-            return _mat4_wheel(gm["pivot"], steer, self._wheel_spin_angle, steer_pivot=sp)
+            sa = gm.get("steer_axis") if is_front else None
+            return _mat4_wheel(gm["pivot"], steer, self._wheel_spin_angle, steer_pivot=sp, steer_axis=sa)
         if part.startswith("caliper_"):
             is_front = part.endswith("_lf") or part.endswith("_rf")
             steer = math.radians(self.steer_deg) if is_front else 0.0
             sp = gm.get("steer_pivot") if is_front else None
-            return _mat4_wheel(gm["pivot"], steer, 0.0, steer_pivot=sp)
+            sa = gm.get("steer_axis") if is_front else None
+            return _mat4_wheel(gm["pivot"], steer, 0.0, steer_pivot=sp, steer_axis=sa)
         if gm.get("popup_anim") is not None:
             # Smoothstep ease-in-out on _popup_t
             t = self._popup_t

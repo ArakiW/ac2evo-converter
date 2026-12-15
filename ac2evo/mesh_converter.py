@@ -22,12 +22,35 @@ from .proto_loader import get_message_class
 
 
 @dataclass
+class SuspensionLinkSpec:
+    """Articulated front suspension linkage (rack-and-pinion tie-rod or chassis-rocker pushrod/pull-rod)."""
+    bone_name: str                       # "SUSP_STEER_LF" | "SUSP_PUSHROD_LF" | ...
+    dir_bone_name: str                   # "DIR_SUSP_STEER_LF" | "DIR_SUSP_PUSHROD_LF" | ...
+    side: str                            # "LF" | "RF"
+    mode: str                            # "rack" | "rocker"
+    p_in: Tuple[float, float, float]     # Chassis steering rack / rocker anchor
+    p_out: Tuple[float, float, float]    # Steering knuckle / upright outer balljoint
+
+
+@dataclass
+class FrontSuspensionRig:
+    """Complete 3D front steering kingpin + articulated linkage rig analyzed from AC1 KN5 & physics."""
+    kingpin_pos: Dict[str, Tuple[float, float, float]] = field(default_factory=dict)
+    kingpin_axis: Dict[str, Tuple[float, float, float]] = field(default_factory=dict)
+    links: Dict[str, SuspensionLinkSpec] = field(default_factory=dict)
+    whole_mesh_link_map: Dict[str, str] = field(default_factory=dict)
+    comp_mesh_link_map: Dict[str, Dict[int, str]] = field(default_factory=dict)
+
+
+@dataclass
 class ConvertedMeshes:
     files: Dict[str, bytes] = field(default_factory=dict)
     bounds_min: Tuple[float, float, float] = (-0.9, 0.0, -2.2)
     bounds_max: Tuple[float, float, float] = (0.9, 1.3, 2.2)
     wheel_positions: Dict[str, Tuple[float, float, float]] = field(default_factory=dict)
     kingpin_positions: Dict[str, Tuple[float, float, float]] = field(default_factory=dict)
+    kingpin_axes: Dict[str, Tuple[float, float, float]] = field(default_factory=dict)
+    susp_link_bones: List[str] = field(default_factory=list)
     steer_pivot: Tuple[float, float, float] = (0.32, 0.80, 0.35)
     steer_rim_center: Tuple[float, float, float] = (0.32, 0.80, 0.35)
     steer_matrix: np.ndarray = field(default_factory=lambda: np.eye(4, dtype=np.float32))
@@ -70,6 +93,77 @@ def _translation_matrix(xyz: Tuple[float, float, float]) -> np.ndarray:
     m[3, 1] = xyz[1]
     m[3, 2] = xyz[2]
     return m
+
+
+def _make_kingpin_matrix(
+    pos: Tuple[float, float, float],
+    up_axis: Tuple[float, float, float] = (0.0, 1.0, 0.0),
+) -> np.ndarray:
+    """Build an orthonormal 4x4 row-vector bone matrix at `pos` with local +Y aligned to `up_axis`.
+
+    Matches official AC EVO Giulia GTAm & RX-7 FD tilted HUB_LF/RF kingpin bone orientation.
+    """
+    uy = np.array(up_axis, dtype=np.float64)
+    ny = float(np.linalg.norm(uy))
+    uy = (uy / ny) if ny > 1e-6 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    if uy[1] < 0.0:
+        uy = -uy
+    z_ref = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    ux = np.cross(uy, z_ref)
+    nx = float(np.linalg.norm(ux))
+    ux = (ux / nx) if nx > 1e-6 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    uz = np.cross(ux, uy)
+    uz /= max(float(np.linalg.norm(uz)), 1e-6)
+    m = np.eye(4, dtype=np.float32)
+    m[0, :3] = ux.astype(np.float32)
+    m[1, :3] = uy.astype(np.float32)
+    m[2, :3] = uz.astype(np.float32)
+    m[3, :3] = np.array(pos, dtype=np.float32)
+    return m
+
+
+def _split_strict_mesh_components(
+    pos: np.ndarray,
+    nrm: np.ndarray,
+    uv: np.ndarray,
+    tan4: np.ndarray,
+    idx: np.ndarray,
+) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Split a mesh strictly by vertex-triangle connectivity (no bbox proximity merging),
+    sorted descending by triangle count so component indices are 100% deterministic.
+    """
+    n = len(pos)
+    tris = idx.reshape(-1, 3)
+    if len(tris) <= 2 or n < 3:
+        return [(pos, nrm, uv, tan4, idx)]
+    parent = list(range(n))
+
+    def find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for t in tris:
+        a, b, c = int(t[0]), int(t[1]), int(t[2])
+        ra, rb, rc = find(a), find(b), find(c)
+        if rb != ra:
+            parent[rb] = ra
+        if rc != ra:
+            parent[rc] = ra
+
+    comp_tris: Dict[int, List[int]] = {}
+    for ti, t in enumerate(tris):
+        comp_tris.setdefault(find(int(t[0])), []).append(ti)
+    if len(comp_tris) <= 1:
+        return [(pos, nrm, uv, tan4, idx)]
+
+    out: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    for _, tlist in sorted(comp_tris.items(), key=lambda kv: len(kv[1]), reverse=True):
+        sub_t = tris[tlist]
+        uniq, inv = np.unique(sub_t.reshape(-1), return_inverse=True)
+        out.append((pos[uniq], nrm[uniq], uv[uniq], tan4[uniq], inv.astype(np.uint32)))
+    return out
 
 
 def _transform_mesh_to_space(
@@ -963,43 +1057,108 @@ def inspect_ac1_wheel_dimensions(
     }
 
 
-def compute_front_kingpin_positions(
+def _clamp_kingpin_axis(
+    raw_axis: np.ndarray,
+    side_sign: float,
+    max_caster_deg: float = 18.0,
+    min_caster_deg: float = -2.0,
+    max_kpi_deg: float = 14.0,
+    min_kpi_deg: float = -2.0,
+) -> Tuple[float, float, float]:
+    """Clamp a 3D kingpin axis vector to physically valid automotive Caster & KPI bounds."""
+    v = np.asarray(raw_axis, dtype=np.float64)
+    if v[1] < 0.0:
+        v = -v
+    if v[1] < 1e-4:
+        return (0.0, 1.0, 0.0)
+    # Positive caster = top tilts rearward (-Z); positive KPI = top tilts inboard (-side_sign * X)
+    caster = math.degrees(math.atan2(-v[2], v[1]))
+    kpi = math.degrees(math.atan2(-v[0] * side_sign, v[1]))
+    caster = max(min_caster_deg, min(max_caster_deg, caster))
+    kpi = max(min_kpi_deg, min(max_kpi_deg, kpi))
+    ax = -side_sign * math.tan(math.radians(kpi))
+    ay = 1.0
+    az = -math.tan(math.radians(caster))
+    n = math.sqrt(ax * ax + ay * ay + az * az)
+    return (ax / n, ay / n, az / n)
+
+
+def _is_explicit_steer_rod_tokens(tokens: List[str]) -> Optional[str]:
+    """Detect explicit AC1 steering tie-rod node names (e.g. SteerArm_L, LEFTSTEERARM, SUSP_STEER_LF, Arm_Steer_L)."""
+    if any(t in ("STEER_HR", "STEER_LR", "STEERING_WHEEL", "STEER_BASE") or t.startswith("STEER_HR") for t in tokens):
+        return None
+    joined = "/".join(tokens)
+    if not any(k in joined for k in ("STEERARM", "STEER_ARM", "ARM_STEER", "SUSP_STEER", "STEER_L", "STEER_R", "FRONT_STEER", "TRACKROD", "TIEROD")):
+        return None
+    if any(k in joined for k in ("_LF", "LEFT", "STEERARM_L", "STEER_ARM_L", "ARM_STEER_L", "STEER_L")):
+        return "LF"
+    if any(k in joined for k in ("_RF", "RIGHT", "STEERARM_R", "STEER_ARM_R", "ARM_STEER_R", "STEER_R")):
+        return "RF"
+    return "AUTO"
+
+
+def analyze_front_suspension_rig(
     kn5: Ac1Kn5,
     wheel_positions: Dict[str, Tuple[float, float, float]],
     susp_ini: Optional[Dict[str, Dict[str, str]]] = None,
-) -> Dict[str, Tuple[float, float, float]]:
-    """Compute true inboard 3D front kingpin / steering axis positions for HUB_LF and HUB_RF.
+) -> FrontSuspensionRig:
+    """Analyze AC1 KN5 & physics into a complete 3D front suspension rig:
+      - True 3D inclined kingpin axis (`kingpin_pos` + `kingpin_axis` with real Caster & KPI)
+      - Articulated steering tie-rods (`SUSP_STEER_LF/RF`, rack-and-pinion solver)
+      - Articulated pushrods / pull-rods (`SUSP_PUSHROD_LF/RF`, chassis-rocker solver)
 
-    Matches official AC EVO open-wheel (SF-25) & road/GT (296 GT3, Giulia GTAm, RX-7 FD) rigging
-    where `HUB_LF/RF` sits at the inboard kingpin pivot and `SUSP_*/WHEEL_*/TYRE_*/DISC_*` are
-    children at `local = wheel_pos - kingpin_pos`.
-
-    Priority:
-      1. 3D exposed front wishbone outer balljoint tips (open-wheel F1 / Formula / exposed arms)
-      2. AC1 `suspensions.ini [FRONT]` `WBTYRE_TOP` / `WBTYRE_BOTTOM` interpolated at hub Y=0
-      3. Realistic road/GT fallback (`0.065 m` inboard of wheel center)
+    Priority for kingpin geometry:
+      0. Explicit AC1 author `HUB_LF`/`HUB_RF` when already placed inboard of `WHEEL_LF`/`WHEEL_RF` (e.g. 312T, GT40)
+      1. 3D exposed upper & lower A-arm outer balljoints (strictly excluding track rods & pushrods/pull-rods!)
+      2. AC1 `suspensions.ini [FRONT]` `WBTYRE_BOTTOM` -> `WBTYRE_TOP` kingpin line
+      3. Realistic road/GT fallback (`0.065 m` inboard, vertical axis)
     """
+    rig = FrontSuspensionRig()
     wlf = wheel_positions.get("WHEEL_LF", (0.76, 0.32, 1.32))
     wrf = wheel_positions.get("WHEEL_RF", (-0.76, 0.32, 1.32))
 
-    # 1. Detect exposed static front wishbone arms reaching inboard->outboard toward each front wheel
+    # Collect explicit DIR_* LookAt target nodes from KN5 (e.g. DIR_SteerArm_L, DIR_LEFTSTEERARM)
+    dir_nodes: Dict[str, Tuple[float, float, float]] = {}
+    for nd in kn5.nodes:
+        nu = nd.name.upper()
+        if nu.startswith("DIR_") or nu.endswith("_DIR"):
+            t = nd.world_matrix[3, :3]
+            if np.all(np.isfinite(t)) and float(np.linalg.norm(t)) > 0.05:
+                dir_nodes[nu] = (float(t[0]), float(t[1]), float(t[2]))
+
+    # 0. Check if AC1 KN5 author explicitly positioned HUB_LF/HUB_RF inboard of WHEEL_LF/WHEEL_RF
+    explicit_hubs: Dict[str, Tuple[float, float, float]] = {}
+    for suf, wpos in (("LF", wlf), ("RF", wrf)):
+        hm = _find_node_world_matrix(kn5, (f"HUB_{suf}",))
+        if hm is not None:
+            hp = hm[3, :3]
+            dx_in = abs(float(wpos[0])) - abs(float(hp[0]))
+            if 0.025 <= dx_in <= 0.24 and abs(float(hp[2]) - float(wpos[2])) <= 0.12:
+                explicit_hubs[suf] = (float(hp[0]), float(wpos[1]), float(hp[2]))
+
+    # 1. Scan KN5 front suspension meshes: separate explicit tie-rods, A-arms, track rods, and pushrods/pull-rods!
     exact_skip = {
         "HUB_LF", "HUB_RF", "HUB_LR", "HUB_RR",
         "SUSP_LF", "SUSP_RF", "SUSP_LF_MESH", "SUSP_RF_MESH",
     }
     sub_skip = (
         "COCKPIT", "DRIVER", "WHEEL_", "RIM_", "TYRE", "TIRE", "DISC_",
-        "COLLIDER", "BLUR", "STEER", "STICKER", "DECAL", "CABLE", "FILO",
+        "COLLIDER", "BLUR", "STICKER", "DECAL", "CABLE", "FILO",
         "WING", "MIRROR", "FENDER", "CHASSIS", "NOSE", "FLOOR", "DIFFUSER",
     )
 
-    side_arms: Dict[str, List[Tuple[float, float, float, float]]] = {"LF": [], "RF": []}
+    # Explicit steering tie-rod meshes grouped by side (keeps SUB0 shaft + SUB1 rod-end together!)
+    explicit_steer_pts: Dict[str, List[np.ndarray]] = {"LF": [], "RF": []}
+    explicit_steer_paths: Dict[str, List[str]] = {"LF": [], "RF": []}
+    explicit_steer_dir: Dict[str, Optional[Tuple[float, float, float]]] = {"LF": None, "RF": None}
+
+    # Candidate front suspension components per side: (mesh_path, comp_idx, is_lower_mesh, x_max, p_in, p_out, z_span, dy)
+    side_comps: Dict[str, List[Tuple[str, int, bool, float, np.ndarray, np.ndarray, float, float]]] = {"LF": [], "RF": []}
+
     for m in kn5.meshes:
-        if not m.visible or not m.renderable or len(m.positions) < 6:
+        if not m.visible or not m.renderable or len(m.positions) < 3 or len(m.indices) < 3:
             continue
         toks = [t.upper() for t in m.node_path.split("/") if t]
-        if any(t in exact_skip for t in toks):
-            continue
         if any(sk in t for t in toks for sk in sub_skip):
             continue
         if not np.all(np.isfinite(m.world_matrix)) or not np.all(np.isfinite(m.positions)):
@@ -1008,78 +1167,239 @@ def compute_front_kingpin_positions(
         if not np.all(np.isfinite(pts)):
             continue
 
-        for suf, wpos, sign in (("LF", wlf, 1.0), ("RF", wrf, -1.0)):
-            wx, wy, wz = float(wpos[0]), float(wpos[1]), float(wpos[2])
-            ax = abs(wx)
-            if ax < 0.45:
+        # A. Explicit steering tie-rod node subtree (e.g. Ferrari 312T SteerArm_L SUB0+SUB1, GT40 LEFTSTEERARM)
+        st_side = _is_explicit_steer_rod_tokens(toks)
+        if st_side is not None:
+            if st_side == "AUTO":
+                cx = float(pts[:, 0].mean())
+                st_side = "LF" if cx >= 0.0 else "RF"
+            wpos = wlf if st_side == "LF" else wrf
+            if abs(float(pts[:, 2].mean()) - float(wpos[2])) < 0.50:
+                explicit_steer_pts[st_side].append(pts)
+                explicit_steer_paths[st_side].append(m.node_path)
+                # Look for matching DIR_<node> target
+                if explicit_steer_dir[st_side] is None:
+                    for tk in toks:
+                        for cand in (f"DIR_{tk}", f"{tk}_DIR"):
+                            if cand in dir_nodes:
+                                explicit_steer_dir[st_side] = dir_nodes[cand]
+                                break
+                        if explicit_steer_dir[st_side] is not None:
+                            break
                 continue
-            mask = (pts[:, 0] * sign) > 0.05
-            if int(np.count_nonzero(mask)) < 6:
-                continue
-            ps = pts[mask]
-            x_abs = ps[:, 0] * sign
-            x_min = float(x_abs.min())
-            x_max = float(x_abs.max())
-            z_min, z_max = float(ps[:, 2].min()), float(ps[:, 2].max())
-            y_min, y_max = float(ps[:, 1].min()), float(ps[:, 1].max())
-            # Slender front suspension arm spanning chassis -> outer balljoint inboard of wheel
-            if (
-                x_min < 0.36
-                and (0.42 <= x_max <= ax - 0.04)
-                and (x_max - x_min) >= 0.22
-                and z_min >= wz - 0.68
-                and z_max <= wz + 0.32
-                and y_min >= wy - 0.30
-                and y_max <= wy + 0.36
-                and (z_max - z_min) < 0.85
-                and (y_max - y_min) < 0.45
-            ):
-                tip = ps[x_abs >= x_max - 0.025]
-                if len(tip) >= 2:
-                    tx = float((tip[:, 0] * sign).mean())
-                    ty = float(tip[:, 1].mean())
-                    tz = float(tip[:, 2].mean())
-                    side_arms[suf].append((x_max, tx, ty, tz))
 
-    detected: Dict[str, Tuple[float, float, float]] = {}
+        if any(t in exact_skip for t in toks) or any("STEER" in t for t in toks):
+            continue
+
+        # Quick spatial filter before splitting connected components
+        front_z = 0.5 * (float(wlf[2]) + float(wrf[2]))
+        front_y = 0.5 * (float(wlf[1]) + float(wrf[1]))
+        if float(pts[:, 2].max()) < front_z - 0.72 or float(pts[:, 2].min()) > front_z + 0.36:
+            continue
+        if float(pts[:, 2].max() - pts[:, 2].min()) >= 0.95:
+            continue
+        if float(pts[:, 1].max() - pts[:, 1].min()) >= 0.55:
+            continue
+        if float(pts[:, 1].min()) < front_y - 0.34 or float(pts[:, 1].max()) > front_y + 0.40:
+            continue
+
+        is_lower_mesh = any(k in t for t in toks for k in ("DOWN", "LOW", "BOT", "SOTTO")) and not any(
+            k in t for t in toks for k in ("UP", "TOP", "SOPRA")
+        )
+        dummy_n = np.zeros_like(pts)
+        dummy_u = np.zeros((len(pts), 2), dtype=np.float32)
+        dummy_t = np.zeros((len(pts), 4), dtype=np.float32)
+        comps = _split_strict_mesh_components(pts, dummy_n, dummy_u, dummy_t, m.indices.astype(np.uint32))
+
+        for ci, (cpts, *_rest) in enumerate(comps):
+            if len(cpts) < 6:
+                continue
+            for suf, wpos, sign in (("LF", wlf, 1.0), ("RF", wrf, -1.0)):
+                wx, wy, wz = float(wpos[0]), float(wpos[1]), float(wpos[2])
+                ax = abs(wx)
+                if ax < 0.45:
+                    continue
+                mask = (cpts[:, 0] * sign) > 0.05
+                if int(np.count_nonzero(mask)) < 6:
+                    continue
+                ps = cpts[mask]
+                x_abs = ps[:, 0] * sign
+                x_min = float(x_abs.min())
+                x_max = float(x_abs.max())
+                z_min, z_max = float(ps[:, 2].min()), float(ps[:, 2].max())
+                y_min, y_max = float(ps[:, 1].min()), float(ps[:, 1].max())
+                if (
+                    x_min < 0.36
+                    and (0.42 <= x_max <= ax - 0.04)
+                    and (x_max - x_min) >= 0.22
+                    and z_min >= wz - 0.68
+                    and z_max <= wz + 0.32
+                    and y_min >= wy - 0.30
+                    and y_max <= wy + 0.36
+                    and (z_max - z_min) < 0.85
+                    and (y_max - y_min) < 0.45
+                ):
+                    tip = ps[x_abs >= x_max - 0.025]
+                    inb = ps[x_abs <= x_min + 0.045]
+                    if len(tip) >= 2 and len(inb) >= 2:
+                        p_out = tip.mean(axis=0).astype(np.float64)
+                        p_in = inb.mean(axis=0).astype(np.float64)
+                        z_span = z_max - z_min
+                        dy = float(p_out[1] - p_in[1])
+                        side_comps[suf].append((m.node_path, ci, is_lower_mesh, x_max, p_in, p_out, z_span, dy))
+
+    # Register explicit AC1 steering tie-rods (Ferrari 312T SteerArm_L, GT40 LEFTSTEERARM, etc.)
+    for suf, sign in (("LF", 1.0), ("RF", -1.0)):
+        if not explicit_steer_pts[suf]:
+            continue
+        all_p = np.concatenate(explicit_steer_pts[suf], axis=0)
+        x_abs = all_p[:, 0] * sign
+        x_min, x_max = float(x_abs.min()), float(x_abs.max())
+        if (x_max - x_min) >= 0.16:
+            tip = all_p[x_abs >= x_max - 0.025]
+            inb = all_p[x_abs <= x_min + 0.045]
+            p_out = tuple(float(v) for v in tip.mean(axis=0))
+            p_in = explicit_steer_dir[suf] or tuple(float(v) for v in inb.mean(axis=0))
+            bname = f"SUSP_STEER_{suf}"
+            rig.links[bname] = SuspensionLinkSpec(
+                bone_name=bname,
+                dir_bone_name=f"DIR_{bname}",
+                side=suf,
+                mode="rack",
+                p_in=p_in,
+                p_out=p_out,
+            )
+            for mp in explicit_steer_paths[suf]:
+                rig.whole_mesh_link_map[mp] = bname
+
+    # Classify multi-component suspension meshes per side into: A-arms, steering track rods, pushrods/pull-rods!
+    detected_pos: Dict[str, Tuple[float, float, float]] = {}
+    detected_axis: Dict[str, Tuple[float, float, float]] = {}
+
     for suf, wpos, sign in (("LF", wlf, 1.0), ("RF", wrf, -1.0)):
-        arms = side_arms[suf]
-        if not arms:
+        wx, wy, wz = float(wpos[0]), float(wpos[1]), float(wpos[2])
+        ax = abs(wx)
+        comps = side_comps[suf]
+        if not comps:
             continue
-        max_reach = max(a[0] for a in arms)
-        top_arms = [a for a in arms if a[0] >= max_reach - 0.035]
-        if not top_arms:
-            continue
-        hi = max(top_arms, key=lambda a: a[2])
-        lo = min(top_arms, key=lambda a: a[2])
-        if (hi[2] - lo[2]) >= 0.04:
-            # Midpoint of upper & lower wishbone outer balljoints minimizes max drift on both arms
-            kp_x_abs = 0.5 * (hi[1] + lo[1])
-            kp_z = 0.5 * (hi[3] + lo[3])
-        else:
-            kp_x_abs = float(np.mean([a[1] for a in top_arms]))
-            kp_z = float(np.mean([a[3] for a in top_arms]))
 
-        ax = abs(float(wpos[0]))
-        dx = ax - kp_x_abs
-        dz = kp_z - float(wpos[2])
-        if 0.04 <= dx <= 0.24:
-            dz = max(-0.10, min(0.08, dz))
-            detected[suf] = (sign * (ax - dx), float(wpos[1]), float(wpos[2]) + dz)
+        # Identify wide lower A-arms first so we can cleanly separate lower steering track rods!
+        wide_lower = [c for c in comps if c[2] and c[6] >= 0.22]
+        wide_lower_z = float(np.mean([c[5][2] for c in wide_lower])) if wide_lower else None
 
-    if "LF" in detected and "RF" not in detected:
-        lx, ly, lz = detected["LF"]
-        detected["RF"] = (-abs(lx), float(wrf[1]), lz - float(wlf[2]) + float(wrf[2]))
-    elif "RF" in detected and "LF" not in detected:
-        rx, ry, rz = detected["RF"]
-        detected["LF"] = (abs(rx), float(wlf[1]), rz - float(wrf[2]) + float(wlf[2]))
+        wishbone_arms: List[Tuple[float, np.ndarray]] = []
+        steer_rod_cand = None
+        pushrod_cand = None
 
-    if "LF" in detected and "RF" in detected:
-        return {"HUB_LF": detected["LF"], "HUB_RF": detected["RF"]}
+        for mp, ci, is_low, x_max, p_in, p_out, z_span, dy in comps:
+            # Steep diagonal slender rod -> Pushrod / Pull-Rod (mode="rocker")
+            if abs(dy) >= 0.09 and z_span < 0.18:
+                if pushrod_cand is None or abs(dy) > abs(pushrod_cand[7]):
+                    pushrod_cand = (mp, ci, is_low, x_max, p_in, p_out, z_span, dy)
+                continue
+            # Horizontal slender track rod inside a lower suspension mesh that already has a wide A-arm!
+            if (
+                is_low
+                and wide_lower_z is not None
+                and z_span < 0.105
+                and abs(dy) < 0.08
+                and abs(float(p_out[2]) - wide_lower_z) >= 0.055
+                and f"SUSP_STEER_{suf}" not in rig.links
+            ):
+                if steer_rod_cand is None or abs(float(p_out[2]) - wide_lower_z) > abs(float(steer_rod_cand[5][2]) - wide_lower_z):
+                    steer_rod_cand = (mp, ci, is_low, x_max, p_in, p_out, z_span, dy)
+                continue
+            wishbone_arms.append((x_max, p_out))
 
-    # 2. Fallback: AC1 suspensions.ini [FRONT] WBTYRE_TOP / WBTYRE_BOTTOM kingpin line at hub Y=0
+        if steer_rod_cand is not None:
+            mp, ci, _, _, p_in, p_out, _, _ = steer_rod_cand
+            bname = f"SUSP_STEER_{suf}"
+            rig.links[bname] = SuspensionLinkSpec(
+                bone_name=bname,
+                dir_bone_name=f"DIR_{bname}",
+                side=suf,
+                mode="rack",
+                p_in=(float(p_in[0]), float(p_in[1]), float(p_in[2])),
+                p_out=(float(p_out[0]), float(p_out[1]), float(p_out[2])),
+            )
+            rig.comp_mesh_link_map.setdefault(mp, {})[ci] = bname
+
+        if pushrod_cand is not None:
+            mp, ci, _, _, p_in, p_out, _, _ = pushrod_cand
+            bname = f"SUSP_PUSHROD_{suf}"
+            rig.links[bname] = SuspensionLinkSpec(
+                bone_name=bname,
+                dir_bone_name=f"DIR_{bname}",
+                side=suf,
+                mode="rocker",
+                p_in=(float(p_in[0]), float(p_in[1]), float(p_in[2])),
+                p_out=(float(p_out[0]), float(p_out[1]), float(p_out[2])),
+            )
+            rig.comp_mesh_link_map.setdefault(mp, {})[ci] = bname
+
+        # Compute exact 3D kingpin point & axis from outer-reaching wishbone balljoints ONLY!
+        if wishbone_arms:
+            max_reach = max(a[0] for a in wishbone_arms)
+            top_arms = [a for a in wishbone_arms if a[0] >= max_reach - 0.04]
+            if top_arms:
+                hi_y = max(float(a[1][1]) for a in top_arms)
+                lo_y = min(float(a[1][1]) for a in top_arms)
+                if (hi_y - lo_y) >= 0.06:
+                    mid_y = 0.5 * (hi_y + lo_y)
+                    up_pts = np.array([a[1] for a in top_arms if float(a[1][1]) >= mid_y], dtype=np.float64)
+                    lo_pts = np.array([a[1] for a in top_arms if float(a[1][1]) < mid_y], dtype=np.float64)
+                    p_up = up_pts.mean(axis=0)
+                    p_lo = lo_pts.mean(axis=0)
+                    # Evaluate 3D kingpin line at y = wheel_y so P_lo & P_up both stay 0.0mm fixed!
+                    t_y = max(-0.25, min(1.25, (wy - float(p_lo[1])) / max(float(p_up[1] - p_lo[1]), 1e-4)))
+                    p_kp = p_lo + t_y * (p_up - p_lo)
+                    kp_x_abs = float(p_kp[0] * sign)
+                    kp_z = float(p_kp[2])
+                    kp_ax = _clamp_kingpin_axis(p_up - p_lo, sign)
+                else:
+                    mean_p = np.mean([a[1] for a in top_arms], axis=0)
+                    kp_x_abs = float(mean_p[0] * sign)
+                    kp_z = float(mean_p[2])
+                    kp_ax = (0.0, 1.0, 0.0)
+
+                dx = ax - kp_x_abs
+                dz = kp_z - wz
+                if 0.04 <= dx <= 0.24:
+                    dz = max(-0.10, min(0.08, dz))
+                    detected_pos[suf] = (sign * (ax - dx), wy, wz + dz)
+                    detected_axis[suf] = kp_ax
+
+    # Priority 0 overrides position if author explicitly placed HUB_LF/HUB_RF inboard of WHEEL_LF/WHEEL_RF
+    for suf in ("LF", "RF"):
+        if suf in explicit_hubs:
+            detected_pos[suf] = explicit_hubs[suf]
+            detected_axis.setdefault(suf, (0.0, 1.0, 0.0))
+
+    # Mirror if only one side detected
+    if "LF" in detected_pos and "RF" not in detected_pos:
+        lx, _, lz = detected_pos["LF"]
+        detected_pos["RF"] = (-abs(lx), float(wrf[1]), lz - float(wlf[2]) + float(wrf[2]))
+        ax_l = detected_axis.get("LF", (0.0, 1.0, 0.0))
+        detected_axis["RF"] = (-ax_l[0], ax_l[1], ax_l[2])
+    elif "RF" in detected_pos and "LF" not in detected_pos:
+        rx, _, rz = detected_pos["RF"]
+        detected_pos["LF"] = (abs(rx), float(wlf[1]), rz - float(wrf[2]) + float(wlf[2]))
+        ax_r = detected_axis.get("RF", (0.0, 1.0, 0.0))
+        detected_axis["LF"] = (-ax_r[0], ax_r[1], ax_r[2])
+
+    if "LF" in detected_pos and "RF" in detected_pos:
+        rig.kingpin_pos = {"HUB_LF": detected_pos["LF"], "HUB_RF": detected_pos["RF"]}
+        rig.kingpin_axis = {
+            "HUB_LF": detected_axis.get("LF", (0.0, 1.0, 0.0)),
+            "HUB_RF": detected_axis.get("RF", (0.0, 1.0, 0.0)),
+        }
+        return rig
+
+    # 2. Fallback: AC1 suspensions.ini [FRONT] WBTYRE_BOTTOM -> WBTYRE_TOP kingpin line
     kp_dx = 0.065
     kp_dz = 0.0
+    kp_ax_lf = (0.0, 1.0, 0.0)
+    kp_ax_rf = (0.0, 1.0, 0.0)
     if susp_ini and "FRONT" in susp_ini:
         fr = susp_ini["FRONT"]
         top_s = fr.get("WBTYRE_TOP") or fr.get("STRUT_TYRE")
@@ -1091,6 +1411,8 @@ def compute_front_kingpin_positions(
                 t = max(0.0, min(1.0, (0.0 - by) / (ty - by)))
                 raw_dx = bx + t * (tx - bx)
                 raw_dz = bz + t * (tz - bz)
+                kp_ax_lf = _clamp_kingpin_axis(np.array([-(tx - bx), ty - by, tz - bz]), +1.0, max_caster_deg=12.0)
+                kp_ax_rf = (-kp_ax_lf[0], kp_ax_lf[1], kp_ax_lf[2])
             else:
                 raw_dx = 0.5 * (bx + tx)
                 raw_dz = 0.5 * (bz + tz)
@@ -1105,10 +1427,21 @@ def compute_front_kingpin_positions(
 
     lf_sign = 1.0 if float(wlf[0]) >= 0.0 else -1.0
     rf_sign = -1.0 if float(wrf[0]) <= 0.0 else 1.0
-    return {
+    rig.kingpin_pos = {
         "HUB_LF": (lf_sign * max(0.25, abs(float(wlf[0])) - kp_dx), float(wlf[1]), float(wlf[2]) + kp_dz),
         "HUB_RF": (rf_sign * max(0.25, abs(float(wrf[0])) - kp_dx), float(wrf[1]), float(wrf[2]) + kp_dz),
     }
+    rig.kingpin_axis = {"HUB_LF": kp_ax_lf, "HUB_RF": kp_ax_rf}
+    return rig
+
+
+def compute_front_kingpin_positions(
+    kn5: Ac1Kn5,
+    wheel_positions: Dict[str, Tuple[float, float, float]],
+    susp_ini: Optional[Dict[str, Dict[str, str]]] = None,
+) -> Dict[str, Tuple[float, float, float]]:
+    """Backward-compatible wrapper returning front kingpin HUB_LF/HUB_RF positions."""
+    return analyze_front_suspension_rig(kn5, wheel_positions, susp_ini=susp_ini).kingpin_pos
 
 
 def convert_meshes(
@@ -1159,30 +1492,57 @@ def convert_meshes(
         out.steer_matrix = _translation_matrix(out.steer_pivot)
     out.steer_rim_center = out.steer_pivot
 
-    # Compute true inboard front kingpin pivots (HUB_LF / HUB_RF) matching official AC EVO cars
-    # (SF-25, 296 GT3, Giulia GTAm, RX-7 FD): HUB_LF/RF sits at the inboard steering axis while
-    # SUSP_*/WHEEL_*/TYRE_*/DISC_* are children at local = (wheel_pos - kingpin_pos)!
-    front_kingpins = compute_front_kingpin_positions(lod0_kn5, out.wheel_positions, susp_ini=susp_ini)
-    out.kingpin_positions = dict(front_kingpins)
+    # Analyze full 3D front suspension rig (inclined kingpin HUB_LF/RF + articulated SUSP_STEER_* & SUSP_PUSHROD_*)
+    front_rig = analyze_front_suspension_rig(lod0_kn5, out.wheel_positions, susp_ini=susp_ini)
+    out.kingpin_positions = dict(front_rig.kingpin_pos)
+    out.kingpin_axes = dict(front_rig.kingpin_axis)
+    out.susp_link_bones = sorted(front_rig.links.keys())
 
-    # Build standard AC EVO exterior skeleton:
-    # HUB_* -> SUSP_* (steering caliper/knuckle/brake duct), WHEEL_* (rim), TYRE_* (tyre), DISC_* (spinning rotor)!
+    # Build standard AC EVO exterior skeleton (matching official SF-25 / Giulia GTAm / RX-7 FD):
+    # HUB_* (inclined kingpin) -> SUSP_* (caliper/brake duct), WHEEL_* (rim), TYRE_* (tyre), DISC_* (rotor),
+    # plus articulated SUSP_STEER_* + DIR_SUSP_STEER_* & SUSP_PUSHROD_* + DIR_SUSP_PUSHROD_*!
     ident = np.eye(4, dtype=np.float32)
     ext_bones: List[Tuple[str, str, np.ndarray]] = [
         ("CAR_BODY", "", ident),
         ("MIRROR_1", "CAR_BODY", _translation_matrix((0.85, 0.90, 0.40))),
         ("MIRROR_2", "CAR_BODY", _translation_matrix((-0.85, 0.90, 0.40))),
     ]
+    hub_world_mats: Dict[str, np.ndarray] = {}
     for suffix in ("LF", "RF", "LR", "RR"):
         wpos = out.wheel_positions[f"WHEEL_{suffix}"]
-        hpos = front_kingpins.get(f"HUB_{suffix}", wpos)
-        child_off = (wpos[0] - hpos[0], wpos[1] - hpos[1], wpos[2] - hpos[2])
-        child_mat = _translation_matrix(child_off) if (abs(child_off[0]) > 1e-5 or abs(child_off[1]) > 1e-5 or abs(child_off[2]) > 1e-5) else ident
-        ext_bones.append((f"HUB_{suffix}", "CAR_BODY", _translation_matrix(hpos)))
+        hpos = front_rig.kingpin_pos.get(f"HUB_{suffix}", wpos)
+        haxis = front_rig.kingpin_axis.get(f"HUB_{suffix}", (0.0, 1.0, 0.0))
+        hub_mat = _make_kingpin_matrix(hpos, haxis) if suffix in ("LF", "RF") else _translation_matrix(hpos)
+        hub_world_mats[suffix] = hub_mat
+        try:
+            hub_inv = np.linalg.inv(hub_mat).astype(np.float32)
+        except np.linalg.LinAlgError:
+            hub_inv = _translation_matrix((-hpos[0], -hpos[1], -hpos[2]))
+        child_mat = (_translation_matrix(wpos) @ hub_inv).astype(np.float32)
+        if float(np.max(np.abs(child_mat - ident))) < 1e-5:
+            child_mat = ident
+        ext_bones.append((f"HUB_{suffix}", "CAR_BODY", hub_mat))
         ext_bones.append((f"SUSP_{suffix}", f"HUB_{suffix}", child_mat))
         ext_bones.append((f"WHEEL_{suffix}", f"HUB_{suffix}", child_mat))
         ext_bones.append((f"TYRE_{suffix}", f"HUB_{suffix}", child_mat))
         ext_bones.append((f"DISC_{suffix}", f"HUB_{suffix}", child_mat))
+
+    # Register official AC EVO LookAt suspension link bones (SUSP_STEER_* + DIR_SUSP_STEER_*, SUSP_PUSHROD_* + DIR_SUSP_PUSHROD_*)
+    for bname, spec in sorted(front_rig.links.items()):
+        suf = spec.side
+        hub_mat = hub_world_mats[suf]
+        try:
+            hub_inv = np.linalg.inv(hub_mat).astype(np.float32)
+        except np.linalg.LinAlgError:
+            hub_inv = ident
+        if spec.mode == "rack":
+            # Steering tie-rod: parented to HUB_* at outer steering knuckle pin, points at DIR_SUSP_STEER_* on CAR_BODY!
+            ext_bones.append((bname, f"HUB_{suf}", (_translation_matrix(spec.p_out) @ hub_inv).astype(np.float32)))
+            ext_bones.append((spec.dir_bone_name, "CAR_BODY", _translation_matrix(spec.p_in)))
+        else:
+            # Pushrod / Pull-rod: parented to CAR_BODY at chassis rocker, points at DIR_SUSP_PUSHROD_* on HUB_*!
+            ext_bones.append((bname, "CAR_BODY", _translation_matrix(spec.p_in)))
+            ext_bones.append((spec.dir_bone_name, f"HUB_{suf}", (_translation_matrix(spec.p_out) @ hub_inv).astype(np.float32)))
     if popup_rig and popup_rig.bones:
         existing_ext_names = {b[0].upper() for b in ext_bones}
         for bname, bpar, bmat in popup_rig.bones:
@@ -1424,6 +1784,20 @@ def convert_meshes(
                     if matched_light is not None:
                         eb_name, em_path = matched_light
 
+                # Route explicit whole-mesh steering tie-rods (e.g. Ferrari 312T SteerArm_L SUB0+SUB1, GT40 LEFTSTEERARM)
+                if km.node_path in front_rig.whole_mesh_link_map:
+                    ext_acc.add(eb_name, em_path, pos, nrm, uv, tan4, idx, bone_name=front_rig.whole_mesh_link_map[km.node_path])
+                    continue
+
+                # Route multi-component front suspension meshes (splits ACFL F1 track rod -> SUSP_STEER_* & pushrod/pull-rod -> SUSP_PUSHROD_*)
+                if lod_idx == 0 and km.node_path in front_rig.comp_mesh_link_map:
+                    comp_map = front_rig.comp_mesh_link_map[km.node_path]
+                    comps_s = _split_strict_mesh_components(pos, nrm, uv, tan4, idx)
+                    for ci_s, (cp, cn, cuv, ctan, cidx) in enumerate(comps_s):
+                        target_b = comp_map.get(ci_s, "CAR_BODY")
+                        ext_acc.add(eb_name, em_path, cp, cn, cuv, ctan, cidx, bone_name=target_b)
+                    continue
+
                 # Resolve spatial auto-corner assignment for un-suffixed brake discs / calipers!
                 if bone in ("DISC_AUTO", "SUSP_AUTO"):
                     b_prefix = "DISC" if bone == "DISC_AUTO" else "SUSP"
@@ -1545,8 +1919,10 @@ def convert_meshes(
                 out.kingpin_positions[hub_name] = (kx, ky + cy, kz + cz)
             for idx_b, (bname, bpar, bmat) in enumerate(ext_bones):
                 if bname == hub_name:
-                    nhpos = (float(bmat[3, 0]), float(bmat[3, 1]) + cy, float(bmat[3, 2]) + cz)
-                    ext_bones[idx_b] = (bname, bpar, _translation_matrix(nhpos))
+                    nm = bmat.copy()
+                    nm[3, 1] = float(nm[3, 1]) + cy
+                    nm[3, 2] = float(nm[3, 2]) + cz
+                    ext_bones[idx_b] = (bname, bpar, nm)
                     break
 
     # Serialize exterior.mesh

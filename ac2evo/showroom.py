@@ -33,7 +33,11 @@ from .ac1_reader import (
     read_acd_archive,
 )
 from .kspkg import KsPkgReader
-from .mesh_converter import compute_front_kingpin_positions
+from .mesh_converter import (
+    _split_strict_mesh_components,
+    analyze_front_suspension_rig,
+    compute_front_kingpin_positions,
+)
 from .proto_loader import get_message_class
 from .sdk_bridge import AceEnvironment, detect_environment
 from .texture_converter import TILE_BYTES, _open_image_fast
@@ -801,6 +805,8 @@ def _append_packed_mesh(
     blob_cursor: List[int],
     popup_anim: Optional[Dict[str, Any]] = None,
     steer_pivot: Optional[Tuple[float, float, float]] = None,
+    steer_axis: Optional[Tuple[float, float, float]] = None,
+    susp_link: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     if len(pos) < 3 or len(idx) < 3 or not batches:
         return None
@@ -839,6 +845,14 @@ def _append_packed_mesh(
             round(float(steer_pivot[1]), 4),
             round(float(steer_pivot[2]), 4),
         ]
+    if steer_axis is not None:
+        entry["steer_axis"] = [
+            round(float(steer_axis[0]), 5),
+            round(float(steer_axis[1]), 5),
+            round(float(steer_axis[2]), 5),
+        ]
+    if susp_link is not None:
+        entry["susp_link"] = susp_link
     if popup_anim is not None:
         entry["popup_anim"] = popup_anim
     return entry
@@ -857,6 +871,7 @@ def _pack_mesh_lod_into_blob(
     skip_batch_names: Tuple[str, ...] = ("EXT_RIM_BLUR", "EXT_RIM_BLUR_STATIC"),
     local_offset: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     steer_pivot: Optional[Tuple[float, float, float]] = None,
+    steer_axis: Optional[Tuple[float, float, float]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Pack one MeshLodData into interleaved [pos3, nrm3, uv2] float32 + uint32 index stream."""
     pos_raw = np.asarray(lod.positions, dtype=np.float32)
@@ -904,41 +919,63 @@ def _pack_mesh_lod_into_blob(
             }
         )
     return _append_packed_mesh(
-        pos, nrm, uv, idx, batches, part, mesh_id, pivot, blob_parts, blob_cursor, steer_pivot=steer_pivot
+        pos,
+        nrm,
+        uv,
+        idx,
+        batches,
+        part,
+        mesh_id,
+        pivot,
+        blob_parts,
+        blob_cursor,
+        steer_pivot=steer_pivot,
+        steer_axis=steer_axis,
     )
 
 
-def _resolve_evo_front_steer_hubs(
+def _resolve_evo_front_steer_rig(
     kr: KsPkgReader,
     car_root: str,
     bone_world_mats: Dict[str, np.ndarray],
     wheel_hubs: Dict[str, Tuple[float, float, float]],
-) -> Dict[str, Tuple[float, float, float]]:
-    """Resolve true inboard 3D front kingpin steering pivots (HUB_LF/HUB_RF) for AC EVO mods.
+) -> Tuple[Dict[str, Tuple[float, float, float]], Dict[str, Tuple[float, float, float]], int]:
+    """Resolve true 3D front kingpin pivots, 3D kingpin axes (Caster + KPI), and mechanical max steer angle
+    for an AC EVO car package.
 
-    Uses authoritative `HUB_LF`/`HUB_RF` bones whenever they sit inboard of `WHEEL_LF`/`WHEEL_RF`
-    (official AC EVO cars & v0.15.1+ converted mods), with automatic fallback to `CarData` front
-    suspension geometry (`tyreTop`/`tyreBottom`) for legacy/third-party EVO mods where `HUB == WHEEL`.
+    Uses authoritative `HUB_LF`/`HUB_RF` position + local `+Y` axis whenever inboard of `WHEEL_LF`/`WHEEL_RF`
+    (official AC EVO cars & v0.15.2+ converted mods), with automatic fallback to `CarData` front suspension
+    geometry (`tyreBottom -> tyreTop`) and `controls.steer_lock / steerRatio`.
     """
     steer_hubs: Dict[str, Tuple[float, float, float]] = {}
+    steer_axes: Dict[str, Tuple[float, float, float]] = {}
     for suf in ("lf", "rf"):
         su = suf.upper()
         wpos = wheel_hubs[suf]
         bm = bone_world_mats.get(f"HUB_{su}")
         if bm is not None:
             hp = bm[3, :3]
+            hy = bm[1, :3]
             if np.all(np.isfinite(hp)):
                 dx_in = abs(wpos[0]) - abs(float(hp[0]))
                 sep = math.hypot(float(hp[0]) - wpos[0], float(hp[2]) - wpos[2])
                 if 0.015 <= dx_in <= 0.28 and 0.015 <= sep <= 0.30:
                     steer_hubs[suf] = (float(hp[0]), float(hp[1]), float(hp[2]))
+                    yn = float(np.linalg.norm(hy))
+                    if np.all(np.isfinite(hy)) and yn > 0.5 and abs(float(hy[1]) / yn) > 0.75:
+                        ay = hy / yn
+                        if ay[1] < 0.0:
+                            ay = -ay
+                        steer_axes[suf] = (float(ay[0]), float(ay[1]), float(ay[2]))
+                    else:
+                        steer_axes[suf] = (0.0, 1.0, 0.0)
 
-    if "lf" in steer_hubs and "rf" in steer_hubs:
-        return steer_hubs
-
-    # Fallback: read front suspension geometry from CarData inside the .kspkg (handles Skoda Kodiaq GT & legacy mods!)
+    # Read CarData for max mechanical steering angle (e.g. F1 = 20 deg, 312T = 19 deg, Road/GT = 30-32 deg)
+    # and fallback suspension geometry when HUB == WHEEL (legacy/third-party mods like Skoda Kodiaq GT).
     kp_dx = 0.065
     kp_dz = 0.0
+    cd_axis_lf = (0.0, 1.0, 0.0)
+    max_steer_deg = 32
     try:
         CarData = get_message_class("CarData")
         cd_cands = [
@@ -949,6 +986,10 @@ def _resolve_evo_front_steer_hubs(
         if cd_cands:
             cd = CarData()
             cd.ParseFromString(kr.read_bytes(cd_cands[0]))
+            lock = float(getattr(cd.controls, "steer_lock", 0.0) or 0.0)
+            ratio = abs(float(getattr(cd.controls, "steerRatio", 0.0) or 0.0))
+            if lock > 60.0 and ratio > 2.5:
+                max_steer_deg = max(18, min(32, int(round(lock / ratio))))
             sg = cd.suspensions.suspension_geometry_front
             dw = sg.dW_data
             st = sg.strut
@@ -959,6 +1000,10 @@ def _resolve_evo_front_steer_hubs(
                     t = max(0.0, min(1.0, (0.0 - by) / (ty - by)))
                     raw_dx = bx + t * (tx - bx)
                     raw_dz = bz + t * (tz - bz)
+                    av = np.array([-(tx - bx), ty - by, tz - bz], dtype=np.float64)
+                    an = float(np.linalg.norm(av))
+                    if an > 1e-4 and av[1] / an > 0.85:
+                        cd_axis_lf = (float(av[0] / an), float(av[1] / an), float(av[2] / an))
                 else:
                     raw_dx = 0.5 * (bx + tx)
                     raw_dz = 0.5 * (bz + tz)
@@ -973,17 +1018,22 @@ def _resolve_evo_front_steer_hubs(
 
     for suf in ("lf", "rf"):
         if suf in steer_hubs:
+            # If HUB bone was vertical identity (e.g. SF-25) but CarData has real KPI+Caster, adopt it only if needed
+            steer_axes.setdefault(suf, (0.0, 1.0, 0.0))
             continue
         wx, wy, wz = wheel_hubs[suf]
         sign = 1.0 if wx >= 0.0 else -1.0
         steer_hubs[suf] = (sign * max(0.25, abs(wx) - kp_dx), wy, wz + kp_dz)
-    return steer_hubs
+        steer_axes[suf] = cd_axis_lf if suf == "lf" else (-cd_axis_lf[0], cd_axis_lf[1], cd_axis_lf[2])
+    return steer_hubs, steer_axes, max_steer_deg
 
 
 def _pack_skinned_exterior_lod(
     lod: Any,
     wheel_hubs: Dict[str, Tuple[float, float, float]],
     steer_hubs: Dict[str, Tuple[float, float, float]],
+    steer_axes: Dict[str, Tuple[float, float, float]],
+    bone_world_mats: Dict[str, np.ndarray],
     popup_anims: Dict[str, Dict[str, Any]],
     blob_parts: List[bytes],
     blob_cursor: List[int],
@@ -1025,9 +1075,11 @@ def _pack_skinned_exterior_lod(
 
     # Map each bone index -> showroom part key
     # In official AC EVO (SF-25, Giulia GTAm, RX-7 FD, 296 GT3), BOTH HUB_* (steering upright/brake duct)
-    # and SUSP_* (steering caliper) rotate around the front kingpin; guard legacy chassis-spanning arms!
+    # and SUSP_* (steering caliper) rotate around the front kingpin, while SUSP_STEER_* (track rod / tie-rod)
+    # and SUSP_PUSHROD_* / SUSP_PULLROD_* solve real-time 2-point linkage kinematics!
     bone_to_part: Dict[int, str] = {}
     popup_part_meta: Dict[str, Dict[str, Any]] = {}
+    susp_link_meta: Dict[str, Dict[str, Any]] = {}
     for bi, bn in enumerate(bone_names):
         if bn in popup_anims:
             pkey = f"popup_{bn.lower()}"
@@ -1035,6 +1087,70 @@ def _pack_skinned_exterior_lod(
             popup_part_meta[pkey] = popup_anims[bn]
             continue
         assigned = "exterior"
+        for suf in ("LF", "RF"):
+            sl = suf.lower()
+            sign = 1.0 if suf == "LF" else -1.0
+            if bn == f"SUSP_STEER_{suf}":
+                l_pts = pos[v_bone == bi]
+                if len(l_pts) >= 4:
+                    x_abs = l_pts[:, 0] * sign
+                    x_min, x_max = float(x_abs.min()), float(x_abs.max())
+                    if (x_max - x_min) >= 0.14:
+                        tip = l_pts[x_abs >= x_max - 0.025].mean(axis=0)
+                        inb = l_pts[x_abs <= x_min + 0.045].mean(axis=0)
+                        dm = bone_world_mats.get(f"DIR_{bn}")
+                        if dm is None:
+                            dm = bone_world_mats.get(f"{bn}_DIR")
+                        bm_self = bone_world_mats.get(bn)
+                        p_in = tuple(float(v) for v in dm[3, :3]) if dm is not None else tuple(float(v) for v in inb)
+                        if bm_self is not None and abs(float(bm_self[3, 0])) > 0.40:
+                            p_out = tuple(float(v) for v in bm_self[3, :3])
+                        else:
+                            p_out = tuple(float(v) for v in tip)
+                        pkey = f"steer_link_{sl}"
+                        assigned = pkey
+                        sp = steer_hubs.get(sl, wheel_hubs[sl])
+                        sa = steer_axes.get(sl, (0.0, 1.0, 0.0))
+                        susp_link_meta[pkey] = {
+                            "mode": "rack",
+                            "side": sl,
+                            "p_in": [round(p_in[0], 4), round(p_in[1], 4), round(p_in[2], 4)],
+                            "p_out": [round(p_out[0], 4), round(p_out[1], 4), round(p_out[2], 4)],
+                            "steer_pivot": [round(sp[0], 4), round(sp[1], 4), round(sp[2], 4)],
+                            "steer_axis": [round(sa[0], 5), round(sa[1], 5), round(sa[2], 5)],
+                        }
+                break
+            if bn in (f"SUSP_PUSHROD_{suf}", f"SUSP_PULLROD_{suf}"):
+                l_pts = pos[v_bone == bi]
+                if len(l_pts) >= 4:
+                    x_abs = l_pts[:, 0] * sign
+                    x_min, x_max = float(x_abs.min()), float(x_abs.max())
+                    if (x_max - x_min) >= 0.14:
+                        tip = l_pts[x_abs >= x_max - 0.025].mean(axis=0)
+                        inb = l_pts[x_abs <= x_min + 0.045].mean(axis=0)
+                        dm = bone_world_mats.get(f"DIR_{bn}")
+                        bm_self = bone_world_mats.get(bn)
+                        p_out = tuple(float(v) for v in dm[3, :3]) if dm is not None else tuple(float(v) for v in tip)
+                        if bm_self is not None and abs(float(bm_self[3, 0])) < 0.36:
+                            p_in = tuple(float(v) for v in bm_self[3, :3])
+                        else:
+                            p_in = tuple(float(v) for v in inb)
+                        pkey = f"rod_link_{sl}"
+                        assigned = pkey
+                        sp = steer_hubs.get(sl, wheel_hubs[sl])
+                        sa = steer_axes.get(sl, (0.0, 1.0, 0.0))
+                        susp_link_meta[pkey] = {
+                            "mode": "rocker",
+                            "side": sl,
+                            "p_in": [round(p_in[0], 4), round(p_in[1], 4), round(p_in[2], 4)],
+                            "p_out": [round(p_out[0], 4), round(p_out[1], 4), round(p_out[2], 4)],
+                            "steer_pivot": [round(sp[0], 4), round(sp[1], 4), round(sp[2], 4)],
+                            "steer_axis": [round(sa[0], 5), round(sa[1], 5), round(sa[2], 5)],
+                        }
+                break
+        if assigned != "exterior":
+            bone_to_part[bi] = assigned
+            continue
         for suf in ("LF", "RF", "LR", "RR"):
             sl = suf.lower()
             if bn == f"DISC_{suf}":
@@ -1092,14 +1208,21 @@ def _pack_skinned_exterior_lod(
     entries: List[Dict[str, Any]] = []
     for pkey, b_items in part_batches.items():
         steer_piv: Optional[Tuple[float, float, float]] = None
-        if pkey.startswith("disc_"):
+        steer_ax: Optional[Tuple[float, float, float]] = None
+        slink: Optional[Dict[str, Any]] = susp_link_meta.get(pkey)
+        if slink is not None:
+            po = slink["p_out"]
+            pivot = (float(po[0]), float(po[1]), float(po[2]))
+        elif pkey.startswith("disc_"):
             suf = pkey[5:]
             pivot = wheel_hubs[suf]
             steer_piv = steer_hubs.get(suf)
+            steer_ax = steer_axes.get(suf)
         elif pkey.startswith("caliper_"):
             suf = pkey[8:]
             pivot = wheel_hubs[suf]
             steer_piv = steer_hubs.get(suf)
+            steer_ax = steer_axes.get(suf)
         else:
             pivot = (0.0, 0.0, 0.0)
         piv_arr = np.array(pivot, dtype=np.float32)
@@ -1135,6 +1258,8 @@ def _pack_skinned_exterior_lod(
             blob_cursor=blob_cursor,
             popup_anim=popup_part_meta.get(pkey),
             steer_pivot=steer_piv,
+            steer_axis=steer_ax,
+            susp_link=slink,
         )
         if ent is not None:
             entries.append(ent)
@@ -1238,6 +1363,8 @@ def build_evo_car_showroom(mod_id: str, env: Optional[AceEnvironment] = None) ->
         "rr": (-0.82, 0.34, -1.35),
     }
     steer_hubs: Dict[str, Tuple[float, float, float]] = {}
+    steer_axes: Dict[str, Tuple[float, float, float]] = {}
+    max_steer_deg = 32
 
     # 1. Exterior mesh (+ real wheel pivots + skinned disc/caliper/pop-up bone splitting!)
     ext_path = ""
@@ -1272,10 +1399,20 @@ def build_evo_car_showroom(mod_id: str, env: Optional[AceEnvironment] = None) ->
                     if np.all(np.isfinite(p)) and float(np.linalg.norm(p)) > 0.05:
                         wheel_hubs[suf] = (float(p[0]), float(p[1]), float(p[2]))
 
-            steer_hubs = _resolve_evo_front_steer_hubs(kr, car_root, bone_world_mats, wheel_hubs)
+            steer_hubs, steer_axes, max_steer_deg = _resolve_evo_front_steer_rig(kr, car_root, bone_world_mats, wheel_hubs)
             popup_anims = _extract_evo_popup_animations(kr, kr_evo, actor_msg, lod, bone_world_mats)
             ext_entries = _pack_skinned_exterior_lod(
-                lod, wheel_hubs, steer_hubs, popup_anims, blob_parts, blob_cursor, resolve_mat, materials, light_clone_cache
+                lod,
+                wheel_hubs,
+                steer_hubs,
+                steer_axes,
+                bone_world_mats,
+                popup_anims,
+                blob_parts,
+                blob_cursor,
+                resolve_mat,
+                materials,
+                light_clone_cache,
             )
             mesh_entries.extend(ext_entries)
 
@@ -1331,6 +1468,7 @@ def build_evo_car_showroom(mod_id: str, env: Optional[AceEnvironment] = None) ->
                     light_clone_cache,
                     local_offset=r_off,
                     steer_pivot=steer_hubs.get(suf),
+                    steer_axis=steer_axes.get(suf),
                 )
                 if ent:
                     mesh_entries.append(ent)
@@ -1364,6 +1502,7 @@ def build_evo_car_showroom(mod_id: str, env: Optional[AceEnvironment] = None) ->
                 light_clone_cache,
                 local_offset=t_off,
                 steer_pivot=steer_hubs.get(suf),
+                steer_axis=steer_axes.get(suf),
             )
             if ent:
                 mesh_entries.append(ent)
@@ -1406,6 +1545,7 @@ def build_evo_car_showroom(mod_id: str, env: Optional[AceEnvironment] = None) ->
                     materials,
                     light_clone_cache,
                     steer_pivot=steer_hubs.get(suf),
+                    steer_axis=steer_axes.get(suf),
                 )
                 if ent:
                     mesh_entries.append(ent)
@@ -1424,6 +1564,7 @@ def build_evo_car_showroom(mod_id: str, env: Optional[AceEnvironment] = None) ->
         wheel_hubs=wheel_hubs,
         blob_parts=blob_parts,
         tex_sources=tex_sources,
+        max_steer_deg=max_steer_deg,
     )
 
 
@@ -1676,6 +1817,8 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
         "rr": (-0.82, 0.34, -1.35),
     }
     steer_hubs: Dict[str, Tuple[float, float, float]] = {}
+    steer_axes: Dict[str, Tuple[float, float, float]] = {}
+    max_steer_deg = 32
     for suf in ("lf", "rf", "lr", "rr"):
         for cand in (f"WHEEL_{suf.upper()}", f"HUB_{suf.upper()}"):
             found = False
@@ -1689,38 +1832,73 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
             if found:
                 break
 
-    # Compute true inboard front kingpin pivots for AC1 preview (exposed wishbones -> suspensions.ini -> default)
+    # Analyze full 3D front suspension rig (inclined kingpin + articulated steering tie-rods & pushrods/pull-rods)
     susp_ini: Dict[str, Dict[str, str]] = {}
+    car_ini: Dict[str, Dict[str, str]] = {}
     if (p / "data" / "suspensions.ini").is_file():
         susp_ini = parse_ini((p / "data" / "suspensions.ini").read_text(encoding="utf-8", errors="replace"))
-    elif (p / "data.acd").is_file():
+    if (p / "data" / "car.ini").is_file():
+        car_ini = parse_ini((p / "data" / "car.ini").read_text(encoding="utf-8", errors="replace"))
+    if (not susp_ini or not car_ini) and (p / "data.acd").is_file():
         try:
             acd_files = read_acd_archive(p / "data.acd", p.name)
-            raw_s = acd_files.get("suspensions.ini")
-            if raw_s:
-                susp_ini = parse_ini(raw_s.decode("utf-8", errors="replace"))
+            if not susp_ini and acd_files.get("suspensions.ini"):
+                susp_ini = parse_ini(acd_files["suspensions.ini"].decode("utf-8", errors="replace"))
+            if not car_ini and acd_files.get("car.ini"):
+                car_ini = parse_ini(acd_files["car.ini"].decode("utf-8", errors="replace"))
         except Exception:
             pass
-    kp_map = compute_front_kingpin_positions(
+    max_steer_deg = 32
+    if car_ini:
+        ctrl = car_ini.get("CONTROLS", {})
+        slock = parse_float_str(ctrl.get("STEER_LOCK"), 0.0)
+        sratio = abs(parse_float_str(ctrl.get("STEER_RATIO"), 0.0))
+        if slock > 60.0 and sratio > 2.5:
+            max_steer_deg = max(18, min(32, int(round(slock / sratio))))
+
+    front_rig = analyze_front_suspension_rig(
         kn5,
         {f"WHEEL_{k.upper()}": v for k, v in wheel_hubs.items()},
         susp_ini=susp_ini or None,
     )
     steer_hubs: Dict[str, Tuple[float, float, float]] = {
-        "lf": kp_map["HUB_LF"],
-        "rf": kp_map["HUB_RF"],
+        "lf": front_rig.kingpin_pos["HUB_LF"],
+        "rf": front_rig.kingpin_pos["HUB_RF"],
     }
+    steer_axes: Dict[str, Tuple[float, float, float]] = {
+        "lf": front_rig.kingpin_axis.get("HUB_LF", (0.0, 1.0, 0.0)),
+        "rf": front_rig.kingpin_axis.get("HUB_RF", (0.0, 1.0, 0.0)),
+    }
+    ac1_link_meta: Dict[str, Dict[str, Any]] = {}
+    link_bone_to_part: Dict[str, str] = {}
+    for bname, spec in front_rig.links.items():
+        sl = spec.side.lower()
+        pkey = f"steer_link_{sl}" if spec.mode == "rack" else f"rod_link_{sl}"
+        link_bone_to_part[bname] = pkey
+        sp = steer_hubs[sl]
+        sa = steer_axes[sl]
+        ac1_link_meta[pkey] = {
+            "mode": spec.mode,
+            "side": sl,
+            "p_in": [round(spec.p_in[0], 4), round(spec.p_in[1], 4), round(spec.p_in[2], 4)],
+            "p_out": [round(spec.p_out[0], 4), round(spec.p_out[1], 4), round(spec.p_out[2], 4)],
+            "steer_pivot": [round(sp[0], 4), round(sp[1], 4), round(sp[2], 4)],
+            "steer_axis": [round(sa[0], 5), round(sa[1], 5), round(sa[2], 5)],
+        }
 
     popup_node_to_part, popup_part_meta = _extract_ac1_popup_map(kn5, p, lights_ini)
 
     # Partition KN5 meshes properly using node_path.split("/")!
-    groups: Dict[str, List[Ac1Mesh]] = {
+    # Each entry in groups is a tuple (Ac1Mesh, Optional[int comp_idx]) so multi-component F1 wishbone/track-rod meshes split cleanly!
+    groups: Dict[str, List[Tuple[Ac1Mesh, Optional[int]]]] = {
         "exterior": [], "interior": [],
         "wheel_lf": [], "wheel_rf": [], "wheel_lr": [], "wheel_rr": [],
         "disc_lf": [], "disc_rf": [], "disc_lr": [], "disc_rr": [],
         "caliper_lf": [], "caliper_rf": [], "caliper_lr": [], "caliper_rr": [],
     }
     for pk in popup_part_meta:
+        groups[pk] = []
+    for pk in ac1_link_meta:
         groups[pk] = []
 
     for m in kn5.meshes:
@@ -1732,11 +1910,30 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
         if any(any(bad in t for bad in ("DRIVER:", "AC_CREW", "CREW_", "COCKPIT_LR", "RIM_BLUR", "TYRE_BLUR", "WHEEL_BLUR", "BLUR_LF", "BLUR_RF", "BLUR_LR", "BLUR_RR", "BLURRED", "COLLIDER")) for t in up_path):
             continue
 
+        # Articulated whole-mesh steering tie-rods (e.g. Ferrari 312T SteerArm_L SUB0+SUB1)
+        if m.node_path in front_rig.whole_mesh_link_map:
+            pk_link = link_bone_to_part.get(front_rig.whole_mesh_link_map[m.node_path], "exterior")
+            groups[pk_link].append((m, None))
+            continue
+
+        # Multi-component front suspension meshes (splits F1 track rod & pushrod/pull-rod cleanly from A-arms!)
+        if m.node_path in front_rig.comp_mesh_link_map:
+            cmap = front_rig.comp_mesh_link_map[m.node_path]
+            dummy_n = np.zeros_like(m.positions)
+            dummy_u = np.zeros((len(m.positions), 2), dtype=np.float32)
+            dummy_t = np.zeros((len(m.positions), 4), dtype=np.float32)
+            n_comps = len(_split_strict_mesh_components(m.positions, dummy_n, dummy_u, dummy_t, m.indices.astype(np.uint32)))
+            for ci_k in range(n_comps):
+                tb = cmap.get(ci_k)
+                pk_t = link_bone_to_part.get(tb, "exterior") if tb else "exterior"
+                groups[pk_t].append((m, ci_k))
+            continue
+
         # Pop-up headlight pods first
         placed = False
         for t in reversed(up_path):
             if t in popup_node_to_part:
-                groups[popup_node_to_part[t]].append(m)
+                groups[popup_node_to_part[t]].append((m, None))
                 placed = True
                 break
         if placed:
@@ -1751,15 +1948,15 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
             su = suf.upper()
             if (is_disc or f"DISC_{su}" in up_path) and not is_cal:
                 if any(su in t for t in up_path):
-                    groups[f"disc_{suf}"].append(m)
+                    groups[f"disc_{suf}"].append((m, None))
                     placed = True
                     break
             if is_cal and any(su in t for t in up_path):
-                groups[f"caliper_{suf}"].append(m)
+                groups[f"caliper_{suf}"].append((m, None))
                 placed = True
                 break
             if f"WHEEL_{su}" in up_path or f"RIM_{su}" in up_path:
-                groups[f"wheel_{suf}"].append(m)
+                groups[f"wheel_{suf}"].append((m, None))
                 placed = True
                 break
             if f"SUSP_{su}" in up_path or f"HUB_{su}" in up_path:
@@ -1771,15 +1968,15 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
                     and float(np.min(np.abs(w_pts[:, 0]))) < 0.35
                     and float(w_pts[:, 0].max() - w_pts[:, 0].min()) > 0.25
                 )
-                groups["exterior" if is_chassis_arm else f"caliper_{suf}"].append(m)
+                groups["exterior" if is_chassis_arm else f"caliper_{suf}"].append((m, None))
                 placed = True
                 break
         if placed:
             continue
         if any(t in ("COCKPIT_HR", "INT_BASE", "INTERIOR", "STEER_HR") or t.startswith("COCKPIT_HR") for t in up_path):
-            groups["interior"].append(m)
+            groups["interior"].append((m, None))
         else:
-            groups["exterior"].append(m)
+            groups["exterior"].append((m, None))
 
     blob_parts: List[bytes] = []
     blob_cursor = [0]
@@ -1790,24 +1987,32 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
         if not mlist:
             continue
         steer_piv: Optional[Tuple[float, float, float]] = None
-        if gname.startswith("wheel_"):
+        steer_ax: Optional[Tuple[float, float, float]] = None
+        slink = ac1_link_meta.get(gname)
+        if slink is not None:
+            po = slink["p_out"]
+            pivot = (float(po[0]), float(po[1]), float(po[2]))
+        elif gname.startswith("wheel_"):
             suf = gname[6:]
             pivot = wheel_hubs[suf]
             steer_piv = steer_hubs.get(suf)
+            steer_ax = steer_axes.get(suf)
         elif gname.startswith("disc_"):
             suf = gname[5:]
             pivot = wheel_hubs[suf]
             steer_piv = steer_hubs.get(suf)
+            steer_ax = steer_axes.get(suf)
         elif gname.startswith("caliper_"):
             suf = gname[8:]
             pivot = wheel_hubs[suf]
             steer_piv = steer_hubs.get(suf)
+            steer_ax = steer_axes.get(suf)
         else:
             pivot = (0.0, 0.0, 0.0)
         piv_arr = np.array(pivot, dtype=np.float32)
 
         by_mat: Dict[int, List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = {}
-        for m in mlist:
+        for m, comp_idx in mlist:
             mat4 = m.world_matrix
             if not np.all(np.isfinite(mat4)) or not np.all(np.isfinite(m.positions)):
                 continue
@@ -1825,6 +2030,12 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
             idx = m.indices.astype(np.uint32)
             if math.isfinite(det) and det < 0.0:
                 idx = np.ascontiguousarray(idx.reshape(-1, 3)[:, [0, 2, 1]]).reshape(-1)
+            if comp_idx is not None:
+                dummy_t = np.zeros((len(pos), 4), dtype=np.float32)
+                comps = _split_strict_mesh_components(pos.astype(np.float32), nrm.astype(np.float32), uv.astype(np.float32), dummy_t, idx)
+                if comp_idx >= len(comps):
+                    continue
+                pos, nrm, uv, _, idx = comps[comp_idx]
             mid_i = max(0, min(len(materials) - 1, int(m.material_id)))
             by_mat.setdefault(mid_i, []).append((pos.astype(np.float32), nrm.astype(np.float32), uv.astype(np.float32), idx))
 
@@ -1868,6 +2079,8 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
             blob_cursor=blob_cursor,
             popup_anim=popup_part_meta.get(gname),
             steer_pivot=steer_piv,
+            steer_axis=steer_ax,
+            susp_link=slink,
         )
         if ent is not None:
             mesh_entries.append(ent)
@@ -1886,6 +2099,7 @@ def build_ac1_car_showroom(car_id_or_path: str, env: Optional[AceEnvironment] = 
         wheel_hubs=wheel_hubs,
         blob_parts=blob_parts,
         tex_sources=tex_sources,
+        max_steer_deg=max_steer_deg,
     )
 
 
@@ -1900,6 +2114,7 @@ def _finalize_showroom_scene(
     wheel_hubs: Dict[str, Tuple[float, float, float]],
     blob_parts: List[bytes],
     tex_sources: List[Tuple[str, Any]],
+    max_steer_deg: int = 32,
 ) -> ShowroomScene:
     mins = np.array([m["bmin"] for m in mesh_entries], dtype=np.float32).min(axis=0)
     maxs = np.array([m["bmax"] for m in mesh_entries], dtype=np.float32).max(axis=0)
@@ -1935,6 +2150,7 @@ def _finalize_showroom_scene(
             "floor_y": round(float(mins[1]), 3),
             "wheelbase_m": round(wb, 3),
             "track_m": round(track, 3),
+            "max_steer_deg": int(max_steer_deg),
         },
         "stats": {
             "verts": total_verts,

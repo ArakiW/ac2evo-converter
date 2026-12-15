@@ -1304,31 +1304,53 @@ class TestAc2EvoCore(unittest.TestCase):
         self.assertGreater(bc7_count, 0)
 
     def test_v0151_f1_kingpin_steering_axis(self):
-        """Verify true inboard 3D front kingpin steering axis (HUB_LF/RF vs WHEEL_LF/RF) in converter & Showroom."""
+        """Verify true 3D inclined kingpin axis + articulated steering tie-rod & pushrod/pull-rod solver."""
         import math
         import numpy as np
         from ac2evo.ac1_reader import load_ac1_car
         from ac2evo.material_converter import convert_materials_and_textures
         from ac2evo.mesh_converter import convert_meshes
-        from ac2evo.qt_showroom import _mat4_wheel
+        from ac2evo.qt_showroom import _mat4_susp_link, _mat4_wheel
         from ac2evo.showroom import _compute_world_bone_matrices, build_ac1_car_showroom
 
-        # 1. Pure 2-level kingpin kinematics math check: kingpin point MUST remain fixed under steer!
-        pivot = (0.832, 0.392, 1.863)
-        steer_pivot = (0.650, 0.392, 1.808)
-        for deg in (-28.0, 0.0, +28.0):
-            m = _mat4_wheel(pivot, math.radians(deg), 0.0, steer_pivot=steer_pivot)
-            # Local coords of the kingpin point relative to pivot
-            kp_local = np.array([steer_pivot[0] - pivot[0], steer_pivot[1] - pivot[1], steer_pivot[2] - pivot[2], 1.0], dtype=np.float32)
-            kp_world = m @ kp_local
-            self.assertAlmostEqual(float(kp_world[0]), steer_pivot[0], places=4)
-            self.assertAlmostEqual(float(kp_world[1]), steer_pivot[1], places=4)
-            self.assertAlmostEqual(float(kp_world[2]), steer_pivot[2], places=4)
-        # Rest pose (steer=0, spin=0) leaves wheel center unchanged at pivot
-        m0 = _mat4_wheel(pivot, 0.0, 0.0, steer_pivot=steer_pivot)
-        w0 = m0 @ np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
-        self.assertAlmostEqual(float(w0[0]), pivot[0], places=4)
-        self.assertAlmostEqual(float(w0[2]), pivot[2], places=4)
+        # 1. Pure 3D inclined kingpin + axial linkage math check:
+        # Both P_lo and P_up MUST remain exact fixed points (0.0mm drift) under Rodrigues steer!
+        pivot = (0.832, 0.392, 1.954)
+        p_lo = np.array([0.637, 0.368, 1.934], dtype=np.float64)
+        p_up = np.array([0.637, 0.540, 1.880], dtype=np.float64)
+        axis_v = (p_up - p_lo) / np.linalg.norm(p_up - p_lo)
+        steer_axis = (float(axis_v[0]), float(axis_v[1]), float(axis_v[2]))
+        steer_pivot = (float(p_lo[0]), float(p_lo[1]), float(p_lo[2]))
+        for deg in (-20.0, 0.0, +20.0):
+            m = _mat4_wheel(pivot, math.radians(deg), 0.0, steer_pivot=steer_pivot, steer_axis=steer_axis)
+            for pt in (p_lo, p_up):
+                pt_local = np.array([pt[0] - pivot[0], pt[1] - pivot[1], pt[2] - pivot[2], 1.0], dtype=np.float32)
+                pt_world = m @ pt_local
+                self.assertAlmostEqual(float(pt_world[0]), float(pt[0]), places=4)
+                self.assertAlmostEqual(float(pt_world[1]), float(pt[1]), places=4)
+                self.assertAlmostEqual(float(pt_world[2]), float(pt[2]), places=4)
+        # Articulated tie-rod solver keeps inner end anchored at p_in and outer end welded to upright p_out(theta)!
+        p_in = np.array([0.144, 0.389, 1.896], dtype=np.float64)
+        p_out = np.array([0.646, 0.362, 1.899], dtype=np.float64)
+        link_cfg = {
+            "mode": "rack", "side": "lf",
+            "p_in": p_in.tolist(), "p_out": p_out.tolist(),
+            "steer_pivot": list(steer_pivot), "steer_axis": list(steer_axis),
+        }
+        for deg in (-20.0, +20.0):
+            ml = _mat4_susp_link(link_cfg, math.radians(deg))
+            mw = _mat4_wheel(pivot, math.radians(deg), 0.0, steer_pivot=steer_pivot, steer_axis=steer_axis)
+            # Inner end (local = p_in - p_out) MUST stay at p_in!
+            in_w = ml @ np.array([*(p_in - p_out), 1.0], dtype=np.float32)
+            self.assertAlmostEqual(float(in_w[0]), float(p_in[0]), places=3)
+            self.assertAlmostEqual(float(in_w[1]), float(p_in[1]), places=3)
+            self.assertAlmostEqual(float(in_w[2]), float(p_in[2]), places=3)
+            # Outer end (local = 0) MUST match upright point p_out(theta)!
+            out_expected = mw @ np.array([*(p_out - np.array(pivot)), 1.0], dtype=np.float32)
+            out_actual = ml @ np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+            self.assertAlmostEqual(float(out_actual[0]), float(out_expected[0]), places=3)
+            self.assertAlmostEqual(float(out_actual[1]), float(out_expected[1]), places=3)
+            self.assertAlmostEqual(float(out_actual[2]), float(out_expected[2]), places=3)
 
         env = detect_environment()
         if not (env.ac1_cars_dir and (env.sdk_editor_exe or env.evo_game_exe)):
@@ -1336,7 +1358,7 @@ class TestAc2EvoCore(unittest.TestCase):
         get_message_class("MeshData", env.sdk_editor_exe or env.evo_game_exe)
         MeshData = get_message_class("MeshData")
 
-        # 2. Open-wheel F1 (acfl_f1_2024_astonmartin): wishbone balljoint kingpin ~18cm inboard & ~5.5cm behind WHEEL_LF
+        # 2. Open-wheel F1 (acfl_f1_2024_astonmartin): wishbone balljoint kingpin + SUSP_STEER_* + SUSP_PUSHROD_* bones!
         p_am = env.ac1_cars_dir / "acfl_f1_2024_astonmartin"
         if p_am.is_dir():
             car = load_ac1_car(p_am, max_lods=1)
@@ -1357,16 +1379,21 @@ class TestAc2EvoCore(unittest.TestCase):
                 self.assertGreater(dx_in, 0.14, f"F1 HUB_LF must sit inboard at wishbone balljoint, got dx={dx_in:.3f}m")
                 self.assertLess(dx_in, 0.22)
                 self.assertLess(dz, -0.02, f"F1 HUB_LF must sit behind wheel center at wishbone tip, got dz={dz:.3f}m")
-                # World position of WHEEL_LF & SUSP_LF still matches rest wheel center!
                 self.assertAlmostEqual(float(wlf[0]), float(slf[0]), places=4)
                 self.assertAlmostEqual(float(wlf[2]), float(slf[2]), places=4)
+                self.assertIn("SUSP_STEER_LF", wm)
+                self.assertIn("DIR_SUSP_STEER_LF", wm)
+                self.assertIn("SUSP_PUSHROD_LF", wm)
             finally:
                 car.cleanup()
 
             sc_ac1 = build_ac1_car_showroom("acfl_f1_2024_astonmartin", env)
+            self.assertEqual(sc_ac1.manifest["bounds"]["max_steer_deg"], 20)
             by_part = {m["part"]: m for m in sc_ac1.manifest["meshes"]}
             self.assertIn("caliper_lf", by_part)
             self.assertIn("wheel_lf", by_part)
+            self.assertIn("steer_link_lf", by_part)
+            self.assertIn("rod_link_lf", by_part)
             for pk in ("wheel_lf", "caliper_lf"):
                 piv = by_part[pk]["pivot"]
                 sp = by_part[pk].get("steer_pivot")

@@ -1652,6 +1652,16 @@ class Ac2EvoStudioWindow(QMainWindow):
         b = m["bounds"]
         is_evo = m["source_kind"] == "evo"
 
+        # Match steering slider range to this car's real mechanical full lock (e.g. F1 +-20 deg, GT/Road +-30..32 deg)
+        max_st = max(18, min(32, int(b.get("max_steer_deg", 32))))
+        cur_st = max(-max_st, min(max_st, int(round(self.gl_showroom.steer_deg))))
+        self.sr_steer_slider.blockSignals(True)
+        self.sr_steer_slider.setRange(-max_st, max_st)
+        self.sr_steer_slider.setValue(cur_st)
+        self.sr_steer_slider.blockSignals(False)
+        self.lbl_sr_steer.setText(f"{'+' if cur_st > 0 else ''}{cur_st}°")
+        self.gl_showroom.steer_deg = float(cur_st)
+
         self.lbl_sr_title.setText(m["display_name"])
         self.lbl_sr_pill.setText("AC EVO .KSPKG" if is_evo else "AC1 .KN5 原车")
         self.lbl_sr_pill.setProperty("kind", "sfx" if is_evo else "lcd")

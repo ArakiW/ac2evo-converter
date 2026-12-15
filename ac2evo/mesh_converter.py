@@ -1167,12 +1167,12 @@ def analyze_front_suspension_rig(
         if not np.all(np.isfinite(pts)):
             continue
 
-        # A. Explicit steering tie-rod node subtree (e.g. Ferrari 312T SteerArm_L SUB0+SUB1, GT40 LEFTSTEERARM)
+        # A. Explicit steering tie-rod node subtree (e.g. Ferrari 312T SteerArm_L SUB0+SUB1, GT40 LEFTSTEERARM, F40 g_Susp_Steer_LF1)
+        # Always determine LF (+X) vs RF (-X) spatially from actual 3D vertex centroid to guard against artist copy-pasted names like SUSP_RF/g_Susp_Steer_LF1!
         st_side = _is_explicit_steer_rod_tokens(toks)
         if st_side is not None:
-            if st_side == "AUTO":
-                cx = float(pts[:, 0].mean())
-                st_side = "LF" if cx >= 0.0 else "RF"
+            cx = float(pts[:, 0].mean())
+            st_side = "LF" if cx >= 0.0 else "RF"
             wpos = wlf if st_side == "LF" else wrf
             if abs(float(pts[:, 2].mean()) - float(wpos[2])) < 0.50:
                 explicit_steer_pts[st_side].append(pts)

@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QStackedWidget,
@@ -264,7 +265,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(f"ac2evo Studio v{__version__} — Assetto Corsa EVO Native Conversion & Tuning Workbench")
         self.resize(1420, 890)
-        self.setMinimumSize(1240, 700)
+        self.setMinimumSize(1250, 700)
         self.setAcceptDrops(True)
 
         ico_p = Path(__file__).resolve().parent / "assets" / "ac2evo.ico"
@@ -396,8 +397,8 @@ class Ac2EvoStudioWindow(QMainWindow):
             ("tracks", "Track Converter", "tracks"),
             ("library", "Mod Library", "library"),
             ("showroom", "3D Showroom", "showroom"),
-            ("tuning", "Dyno & Tuning", "tuning"),
-            ("livery", "Livery & PBR", "livery"),
+            ("tuning", "Dyno && Tuning", "tuning"),
+            ("livery", "Livery && PBR", "livery"),
         ]
         for key, label, icon_k in stations:
             b = QPushButton(f"  {label}")
@@ -702,7 +703,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         olay.addWidget(self.chk_car_ws)
         olay.addStretch(1)
 
-        self.btn_convert_cars = QPushButton("Convert & Install to Assetto Corsa EVO")
+        self.btn_convert_cars = QPushButton("Convert && Install to Assetto Corsa EVO")
         self.btn_convert_cars.setProperty("role", "primary")
         self.btn_convert_cars.setEnabled(False)
         self.btn_convert_cars.clicked.connect(self._run_convert_cars)
@@ -960,7 +961,9 @@ class Ac2EvoStudioWindow(QMainWindow):
 
         self.track_map_widget = TrackMapWidget()
         mlay.addWidget(self.track_map_widget, 1)
-        mlay.addWidget(_make_label("━ Amber: fast_lane.ai   ━ Cyan: pit_lane.ai   ● Green: start/finish", "monoDim"))
+        lbl_legend = _make_label("━ Amber: fast_lane.ai   ━ Cyan: pit_lane.ai   ● Green: start/finish", "monoDim")
+        lbl_legend.setWordWrap(True)
+        mlay.addWidget(lbl_legend)
         top_split.addWidget(map_card, 11)
 
         opt_card = _make_panel("panel")
@@ -988,14 +991,14 @@ class Ac2EvoStudioWindow(QMainWindow):
         form.addRow("Max texture size:", self.opt_track_tex)
         olay.addLayout(form)
 
-        self.chk_track_reg = QCheckBox("Build non-destructive registry (ac2evo_tracks_registry.kspkg)")
+        self.chk_track_reg = QCheckBox("Build non-destructive track registry")
         self.chk_track_reg.setChecked(True)
-        self.chk_track_ws = QCheckBox("Also export editable SDK track project (ACE-Modder\\mods)")
+        self.chk_track_ws = QCheckBox("Also export editable SDK track project")
         olay.addWidget(self.chk_track_reg)
         olay.addWidget(self.chk_track_ws)
         olay.addStretch(1)
 
-        self.btn_convert_track = QPushButton("Convert Track & Package KSPKG")
+        self.btn_convert_track = QPushButton("Convert Track && Package KSPKG")
         self.btn_convert_track.setProperty("role", "primary")
         self.btn_convert_track.setEnabled(False)
         self.btn_convert_track.clicked.connect(self._run_convert_track)
@@ -1434,6 +1437,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         t_top.addStretch(1)
         title_col.addLayout(t_top)
         self.lbl_sr_telemetry = _make_label("LMB: orbit · RMB: pan · Wheel: zoom · Double-click: reset", "monoDim")
+        self.lbl_sr_telemetry.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         title_col.addWidget(self.lbl_sr_telemetry)
         hlay.addLayout(title_col, 1)
 
@@ -1758,8 +1762,9 @@ class Ac2EvoStudioWindow(QMainWindow):
         tc.setSpacing(2)
         self.lbl_tune_title = _make_label("Select an installed car", "h2")
         self.lbl_tune_sub = _make_label("Pick a car to load its dyno curve and physics", "monoDim")
-        tc.addWidget(self.lbl_tune_title)
-        tc.addWidget(self.lbl_tune_sub)
+        for lbl in (self.lbl_tune_title, self.lbl_tune_sub):
+            lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            tc.addWidget(lbl)
         top.addLayout(tc, 1)
 
         self.btn_tune_3d = QPushButton("3D Showroom")
@@ -1771,7 +1776,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         self.btn_tune_restore = QPushButton("Restore Stock")
         self.btn_tune_restore.setEnabled(False)
         self.btn_tune_restore.clicked.connect(self._restore_tune_backup)
-        self.btn_tune_save = QPushButton("Save Tuning to .kspkg")
+        self.btn_tune_save = QPushButton("Save Tuning")
         self.btn_tune_save.setProperty("role", "primary")
         self.btn_tune_save.setEnabled(False)
         self.btn_tune_save.clicked.connect(self._save_tuning)
@@ -1881,6 +1886,9 @@ class Ac2EvoStudioWindow(QMainWindow):
         c3l.addWidget(_make_label("Swap sound bank (81 official banks)", "muted"))
         self.in_audio_swap = QComboBox()
         c3l.addWidget(self.in_audio_swap)
+        for combo in (self.in_tyre_front, self.in_tyre_rear, self.in_audio_swap):
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(12)
         c3l.addStretch(1)
         rig.addWidget(c3, 1)
 
@@ -1933,6 +1941,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         self.lbl_tune_title.setText(f"{data['display_name']} ({data.get('brand') or data['mod_id']})")
         aud_s = "Native AC1" if data["audio"]["is_native"] else (data["audio"]["event_int"] or "Official")
         self.lbl_tune_sub.setText(f"{p['traction_type']} · {max(1, len(p['gears']) - 2)}-speed · Sound: {aud_s}")
+        self.lbl_tune_sub.setToolTip(self.lbl_tune_sub.text())
 
         self.sl_pwr.setValue(100)
         self.sl_red.setValue(int(p["redline_rpm"]))
@@ -2021,14 +2030,14 @@ class Ac2EvoStudioWindow(QMainWindow):
         w = _TaskWorker(apply_car_tuning, mid, patch, env=self.env, catalog=self.catalog)
         w.finished_ok.connect(
             lambda updated: (
-                self.btn_tune_save.setText("Save Tuning to .kspkg"),
+                self.btn_tune_save.setText("Save Tuning"),
                 self._apply_tune_data(updated),
                 self._set_status(f"Tuning saved to {mid}.kspkg (stock version backed up as .bak)"),
             )
         )
         w.failed.connect(
             lambda err: (
-                self.btn_tune_save.setText("Save Tuning to .kspkg"),
+                self.btn_tune_save.setText("Save Tuning"),
                 self.btn_tune_save.setEnabled(True),
                 QMessageBox.warning(self, "Write Failed", err),
             )

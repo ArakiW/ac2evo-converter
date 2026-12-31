@@ -4,7 +4,7 @@ Converts unencrypted **Assetto Corsa (AC1)** car mods (folder or `.zip`) into `.
 
 ## Quick Start (One-Click GUI)
 
-Double-click [`run_ac2evo.bat`](../run_ac2evo.bat) in the repository root, or run:
+First install the app in a virtual environment (recommended) by following the [setup steps in the main README](../README.md#-quick-start). Then double-click [`run_ac2evo.bat`](../run_ac2evo.bat) in the repository root, or activate the environment and run:
 
 ```powershell
 python -m ac2evo

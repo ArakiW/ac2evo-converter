@@ -47,7 +47,7 @@ Before running the converter, make sure you have installed via **Steam**:
 
 ### 🚀 Quick Start
 
-#### Option 1: Portable Windows EXE (Recommended — No Python Needed)
+#### Option 1: Portable Windows EXE (No Python Needed)
 
 1. Download the latest `AC2EVO_Converter_v0.15.5_win64.zip` from **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)**.
 2. **Extract the full archive** to any folder (keep `AC2EVO_Converter.exe` next to its `_internal` folder).
@@ -55,14 +55,30 @@ Before running the converter, make sure you have installed via **Steam**:
 4. Drag-and-drop AC1 car/track **folders**, `.zip` archives, or ready `.kspkg` / `.json` mods directly onto the window, or pick from your scanned local AC1 library.
 5. Packages are automatically installed to `%USERPROFILE%\Saved Games\ACE\mods\` (compatible with NTFS junctions to store mods on `D:` drive). Launch AC EVO and drive.
 
-#### Option 2: Run from Source (Python 3.10+)
+#### Option 2: Run from Source in a Virtual Environment (Recommended — Python 3.10+)
+
+A virtual environment keeps this app's packages separate from your other Python projects.
+
+**Easiest: use a launcher script.** Double-click `run_gui_from_source.bat`, or run `.\run_gui_from_source.ps1` in PowerShell. Each one creates `.venv` if it is missing, activates it, installs packages when `requirements.txt` has changed, and launches ac2evo Studio. You can also drop AC1 car or track folders onto the `.bat` file to open them.
+
+**Manual setup:** run these commands in PowerShell from the repository root.
 
 ```powershell
-pip install -r requirements.txt
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+```
+
+**Manual launch** (activate the environment first in each new terminal):
+
+```powershell
+.\.venv\Scripts\Activate.ps1
 python -m ac2evo studio
 ```
 
-CLI commands:
+> **If PowerShell blocks scripts**, use `run_gui_from_source.bat`. For manual setup, skip activation and call the environment's Python directly: `.\.venv\Scripts\python.exe -m pip install -r requirements.txt`, then `.\.venv\Scripts\python.exe -m ac2evo studio`. In Command Prompt, activate with `.venv\Scripts\activate.bat` instead.
+
+CLI commands (with the virtual environment active):
 
 ```powershell
 # Launch ac2evo Studio desktop workbench (or classic Tkinter GUI with --legacy-tk)

@@ -10,13 +10,9 @@
   <strong>▶ Watch Demo Video:</strong>
   <a href="https://youtu.be/mxaaX2TA7Po"><strong>YouTube (English · 1080p60)</strong></a>
   &nbsp;|&nbsp;
-  <a href="https://www.bilibili.com/video/BV1HcCmzFE8H/"><strong>Bilibili (中文演示 · BV1HcCmzFE8H)</strong></a>
+  <a href="https://www.bilibili.com/video/BV1HcCmzFE8H/"><strong>Bilibili (Chinese demo · BV1HcCmzFE8H)</strong></a>
   &nbsp;|&nbsp;
   <a href="https://github.com/ArakiW/ac2evo-converter/releases"><strong>Download Portable EXE (v0.15.5)</strong></a>
-</p>
-
-<p align="center">
-  <a href="#english">English</a> &nbsp;·&nbsp; <a href="#中文说明">中文说明</a>
 </p>
 
 <p align="center">
@@ -32,7 +28,7 @@
 
 <a id="english"></a>
 
-## English
+## Overview
 
 > ⚠️ **Note: Not perfect — for reference and easier porting.**
 > Free, open-source personal tool under active development. Some cockpit gauge needles, track details, and edge-case car setups are still a work in progress; optional unpacked official SDK project export is built in so you can fine-tune cars and tracks directly in the official Assetto Corsa EVO SDK.
@@ -127,105 +123,3 @@ python scripts/build_release_package.py
 
 - This repository contains only the open-source converter code — **no game files, SDK binaries, or copyrighted mod assets are included**.
 - Converted packages are intended for personal study and offline single-player use. Please respect original mod authors' licenses and do not redistribute converted mods without permission.
-
----
-
-<a id="中文说明"></a>
-
-## 中文说明
-
-> ⚠️ **提示：非完美，仅供参考和方便移植。**
-> 个人原创开源工具，完全免费，持续更新。部分座舱仪表指针、赛道细节与特殊车型仍在完善中，支持导出官方 SDK 工程目录以便继续手工精修。
-
-将未加密的 **Assetto Corsa (AC1)** 车辆与**赛道** Mod（目录或 `.zip`）一键转换为符合 **Assetto Corsa EVO 0.10.0 官方管线** 规范的 `.kspkg` 模组包，并在全新原创的 **ac2evo Studio** 桌面工坊内完成车辆调校、涂装材质编辑、独立变体克隆与全库管理。
-
-📺 **演示视频**：[YouTube 英文版](https://youtu.be/mxaaX2TA7Po) ｜ [B 站中文版 BV1HcCmzFE8H](https://www.bilibili.com/video/BV1HcCmzFE8H/)
-
-### 📦 使用前置（必看）
-
-使用本转换器前，请确保本机已通过 Steam 安装：
-
-1. **Assetto Corsa EVO**（适配 `0.10.0+`）
-2. **Assetto Corsa EVO SDK**（在 Steam **「库 → 工具」** 中免费搜索安装，用于读取官方 Protobuf 协议、351 款官方轮胎与 81 套官方声浪并完成官方 `.kspkg` 封包）
-3. **Assetto Corsa (AC1)**（可选：用于自动扫描本地 AC1 车辆与赛道库；也可直接手动选择或拖放任意未加密的 AC1 目录、`.zip` 或现成 `.kspkg`）
-
-> 注意：仅支持**未加密**的 AC1 车辆与赛道 Mod（自动检测并跳过 CSP 加密 `.kn5`，不破解 DRM）。
-
-### 🚀 快速开始
-
-#### 方式一：下载绿色免安装 EXE（推荐，无需 Python）
-
-1. 前往 **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)** 下载最新 `AC2EVO_Converter_v0.15.5_win64.zip`。
-2. **完整解压**到任意目录（保持 `AC2EVO_Converter.exe` 与同级 `_internal` 文件夹在一起）。
-3. 双击 `AC2EVO_Converter.exe` 启动 **100% 纯原生 Qt 6 + OpenGL 3.3 桌面客户端** `ac2evo Studio`（零浏览器、零微软 Edge、零 WebView2、零本地端口；如需旧版 Tkinter 界面，可带 `--legacy-tk` 参数运行）。
-4. 支持直接把 AC1 车辆/赛道**整个文件夹**、`.zip` 或成品 `.kspkg` / `.json` 拖进窗口安装或预选，也可在左侧本地库批量勾选一键转换。
-5. 转换完成后自动写入 `%USERPROFILE%\Saved Games\ACE\mods\`（兼容 NTFS 目录联接迁移到 D 盘以节省 C 盘空间），启动 AC EVO 即可游玩。
-
-#### 方式二：从源码运行（Python 3.10+）
-
-```powershell
-pip install -r requirements.txt
-python -m ac2evo studio
-```
-
-常用命令行（CLI）：
-
-```powershell
-# 启动全新 ac2evo Studio 桌面工坊（或使用 --legacy-tk 启动旧版 Tkinter 界面）
-python -m ac2evo studio
-python -m ac2evo gui --legacy-tk
-
-# 环境自检（自动识别 Steam AC1 / AC EVO / 官方 SDK / mods 目录）
-python -m ac2evo doctor
-
-# 搜索本地已安装的 AC1 车辆与赛道
-python -m ac2evo list-ac1 --filter ferrari
-python -m ac2evo list-tracks --filter magione
-
-# 一键批量转换并安装车辆（默认自动移植 AC1 原生引擎声浪）
-python -m ac2evo convert ks_pagani_huayra_bc acfl_f1_2024_redbull
-
-# 一键转换 AC1 赛道（多布局、物理碰撞体、AI 样条与非破坏性赛道注册表）
-python -m ac2evo convert-track magione
-
-# 强制改为匹配 81 套官方 AC EVO 声浪
-python -m ac2evo convert ks_pagani_huayra_bc --audio-mode official
-
-# 导出未封包的官方 SDK 可编辑工程目录（便于进入官方 SDK 细调）
-python -m ac2evo convert ks_pagani_huayra_bc --workspace
-
-# 打包独立免安装 Windows EXE（需安装 pyinstaller）
-python scripts/build_release_package.py
-```
-
-### ✨ 当前版本核心特性（v0.15.5）
-
-- **纯游戏本体免 SDK 容错兼容（v0.15.5 新增）**：当未安装 Steam 官方 AC EVO SDK、回退读取 `AssettoCorsaEVO.exe` 协议时，自动兼容缺失的编辑器专用 `CarTestData` / `ListCarsResponse` 消息（彻底修复 `"Couldn't find message CarTestData"` 报错，仅安装游戏本体也能直接转换）。
-- **轮位/刹车盘片父节点优先识别 + 3D 空间轮心防呆校验（v0.15.4）**：修复 `_match_corner_token()` 在原作者复制轮毂/卡钳子节点命名冲突时（例如丰田埃尔法/传祺 M8 的 `WHEEL_LR/_wheel_lf__009`、Kunos 官方 787B 的 `WHEEL_RR/RIM_RR/RIM_LR_MESH1`）误把四轮合并到 `WHEEL_LF` 导致轮子公转飞出轮拱的问题；新增基于四轮 3D 质心的空间自动纠偏（一次性修复本地实测 484 辆 AC1 车中的 35 辆问题车），并为 AC1 展厅轮心归零补齐外圈采样与 `<= 0.15 m` 安全上限。
-- **AC1 展厅正确渲染、车灯壳恢复与悬挂/轮毂/刹车盘片精准对齐（v0.15.3）**：
-  - **无预乘 Straight-Alpha 贴图管线**：修复 Pillow 缩放 RGBA 时自动用 `Alpha=0` 预乘抹黑 RGB 的问题（彻底修复奥迪 R8 LMS EVO2 GT3 等 BC7 涂装与车灯贴图变黑）。
-  - **AC1 原车展厅渲染全面修复**：补齐 `data.acd` 回退读取 `lights.ini` / `blurred_objects.ini`、过滤皮肤目录 `preview.jpg`/`livery.png` 避免误盖、完整烘焙 `useDetail + txDetail` 车漆与真皮内饰、剔除 `ksBrokenGlass` 碎玻璃叠层、对齐倾角轮毂并绑定真实 `lights.ini` 车灯发光（Pagani、R34、R8、512TR、Countach 在 AC1 与 EVO 展厅中呈现 1:1 一致画质）。
-  - **车灯壳与前后灯组完整恢复**：为透明/彩色/纹路车灯罩生成独立 Kunos 规范 `VehicleGlass`（`baseMaterialPath=""`、`Reflectance=0.5` 并保留 `txDiffuse` + `NormalMap`），新增 `blend_pbr` 着色修复透明灯壳遮挡尾灯（如 R34 四圆尾灯），支持前后合并灯带按 Z 轴自动切分（法拉利 499P 尾部贯穿式 LED 灯带）与纯刹车灯车型尾灯自动提升（兰博基尼 Countach）。
-  - **悬挂 LookAt 骨骼轴向、轮内焊死件剥离与物理-网格零误差同步**：全部 `DIR_SUSP_*` 骨骼局部 `+X` 轴 100% 指向目标（`dot == +1.000`，与 Kunos 官方车一致），新增前上下叉臂 `SUSP_ARM_UP_*` / `SUSP_ARM_LOW_*` 骨骼并覆盖全部 10 支 ACFL F1 2024 车队与 Countach 转向拉杆；拦截 `SUSP_*` 下共享 `ksBrakeDisc` 的非圆形卡钳防自转（Shelby Cobra），自动剥离焊死在 `CAR_BODY` 内的轮内轮毂板/防尘罩/立柱支架（法拉利 499P `Object-18`），并将 `CarData` 轴距、轮距与 `bodyMeshOffset.z` 与 3D 网格同步至误差 `< 1.5 cm`。
-- **真实 3D 倾斜主销轴 + 悬挂连杆实时运动学求解（v0.15.2）**：将前轮转向升级为包含真实主销后倾角（Caster）与内倾角（KPI）的 **3D 倾斜主销轴**（`HUB_LF`/`HUB_RF` 局部 `+Y` 轴完全对齐官方 `Giulia GTAm` / `RX-7 FD`），自动拆离并绑定前转向拉杆（`SUSP_STEER_*` + `DIR_SUSP_STEER_*`）与推杆/拉杆（`SUSP_PUSHROD_*` + `DIR_SUSP_PUSHROD_*`，完整覆盖全 10 支 ACFL F1 2024 车队、法拉利 312T、福特 GT40 等车型）；3D 展厅内置 60 FPS 两点纯轴向连杆实时求解，保证满舵时车鼻端与立柱端零缝隙、零穿模，并按每辆车真实机械满舵角自动匹配转向滑块范围（F1 `±20°`、312T `±18°`、房车/跑车 `±30°–32°`）。
-
-- **官方跳灯动画全链路支持（v0.15.0 新增）**：自动解析 AC1 `animations/lights.ksanim`（v1/v2），转换为官方标准 AC EVO `<car>_ext_lights.animation` 并绑定 `ActorData.car.car_animations.lights` 与 `exterior.mesh` 跳灯骨骼，同时在 3D 展厅切换「车灯 / 跳灯开关」时实时平滑开合（已实测法拉利 512 TR、F40、兰博基尼 Countach、马自达 RX-7、丰田 AE86）。
-- **转向轴 / 刹车卡钳（`SUSP_*`）/ 刹车盘（`DISC_*`）/ 轮毂轮胎 100% 同步联动（v0.15.0 修复）**：补齐官方 5 骨骼单轮结构（`HUB_*` → `SUSP_*`、`DISC_*`、`WHEEL_*`、`TYRE_*`），并自动将卡钳绑定到 `SUSP_*`、刹车盘绑定到 `DISC_*`，彻底解决游戏内与 3D 展厅中转向时卡钳/刹车盘与轮胎轮毂脱节及轮毂不转的问题。
-- **第三方/自制原生 AC EVO Mod 兼容 + GPU 硬件 BC7 贴图直传（v0.15.0 新增）**：完整读取 `ActorData.car.base_meshes` 自定义轮毂与轮胎路径及偏移，支持 OpenGL 硬件 `glCompressedTexImage2D` 直传 BC1/BC3/BC4/BC5/BC7（85 张贴图解码提速 ~12 倍至 1.1 秒），并同步打通 Mod 车库缩略图与涂装室 BC7 解码。
-- **精准车灯防误绑与清晰内饰渲染（v0.15.0 修复）**：重构 `lights.ini` 精确叶节点匹配与大车身防误绑保护、过滤 `COLOR=0,0,0` 与前后灯色校验（彻底修复 499P 整车泛白与 512TR 红头灯），优化内饰 AO×皮革烘焙、`diffuseMult` UV 平铺、后视镜镀铬与通透菲涅尔前挡玻璃着色。
-- **100% 纯原生 Qt 6 + OpenGL 3.3 桌面客户端**：彻底移除任何网页、微软 Edge、WebView2 与本地 HTTP 端口依赖，基于开源 Qt 6 (`PySide6`) 与原生 `QPainter` 矢量控件打造，原生支持直接拖放文件夹 / `.zip` / `.kspkg` / `.json`。
-- **硬件加速 OpenGL 3.3 Core 实时 3D PBR 展厅（4× MSAA）**：零拷贝直读内存网格，支持 GGX 金属粗糙度 + 汽车清漆层 + 棚拍柔光灯带反射 + 菲涅尔透明车窗 + ACES 色调映射；同时支持实时预览 **已安装 AC EVO `.kspkg` 模组**（涂装修改立即可见）与 **本地未转换 AC1 `.kn5` 原车**；内置 360° 自由视角与 6 档预设机位、转台自转、轮毂旋转与前轮转向（`-32° ~ +32°`）、真实 `VehicleLight` 车灯开关、硬件拓扑线框叠加、3 套棚拍光照与材质高亮检查。
-- **六大原创 Pit-Wall 赛道遥测工位**：**车辆转换**、**赛道转换**、**Mod 车库**、**3D 展厅**、**动力工坊**、**涂装材质**。
-- **AC1 → AC EVO 赛道转换器（v0.12.0 新增）**：支持单/多布局 AC1 赛道与实时 `fast_lane.ai` 矢量地图预览，自动转换空间分块静态网格、`surfaces.ini` 路面物理碰撞体（`SurfaceDefinitionData`）、发车格/维修区/计时门、`AISplineData`、SVG + 贴图赛道图与可选官方 SDK 工程目录，并生成**非破坏性** `ac2evo_tracks_registry.kspkg` 注册表覆盖包（绝不修改 Steam 原版 `content.kspkg`）。
-- **动力与底盘工坊 + 独立变体克隆（v0.12.0 新增）**：直接读取已安装车辆 `.kspkg`，实时渲染双曲线马力机（琥珀马力 + 冰青扭矩 + 原厂虚线基准），支持动力倍率、断油红线、涡轮增压（支持外挂增压）、驱动形式（RWD/FWD/AWD）、主减速比、整备质量、刹车、弹簧、倾角、空力、351 套官方轮胎与 81 套官方声浪更换；支持**无损克隆独立变体**（原厂与改装版并存）及修改前自动创建 `.kspkg.bak` 一键还原。
-- **涂装与 PBR 材质实验室（v0.12.0 新增）**：内置实时光学 PBR 材质球，自由调节车漆色调、粗糙度、金属度、清漆层，支持直接拖入 PNG/JPG/DDS 替换车身涂装并同步刷新展厅缩略图。
-- **Mod 车库管理器（v0.12.0 新增）**：原生解码 AC EVO 64 KiB 分块 `.texture` / `.texturemips` 缩略图，展示 `NATIVE SFX` / `LIGHTS` / `LCD` / `TRACK` 状态徽标，支持一键启用/停用、恢复备份、删除以及快速打开游戏或官方 SDK。
-- **轮胎旋转轴 3D 对齐与零重影**：自动消除 AC1 KN5 轮毂自带的静态倾角歪斜，外圈轮缘 YZ 质心同轴归零并同步补偿 `HUB_*` 骨骼；自动解析 `blurred_objects.ini` 彻底消除高速残影双轮重影问题。
-- **完整官方车灯模块**：自动解析 AC1 `lights.ini`，生成官方 `VehicleLight` 材质与 `FunctionMask1`/`FunctionMask2` 分通道贴图、3 档 `CarLightingSystemData`（日行/近光/远光/刹车/倒车/转向双闪/雾灯与 F1 Pit 限速闪烁雨灯）及 3D 物理光源。
-- **AC1 原生 FMOD 2.03 声浪自动移植**：调用本机 AC EVO 自带 `fmod.dll` 直接解码 AC1 `sfx/*.bank` 引擎声浪循环，按转速精准重采样并编译为符合 AC EVO FMOD 2.03 规范的原生 `.bank`（原车无声浪时自动回退至 81 套官方声浪）。
-- **机械仪表指针、Coherent UI 数显、351 款官方轮胎与 201 帧车手双手 IK**：透明通道与自发光修复表盘指针、多屏座舱实时遥测、3D 轮毂防脱节保护、混动 ERS/DRS 与倒档修复。
-
-### ⚖️ 免责声明
-
-- 本工具为开源转换辅助工具，**不包含任何游戏本体、SDK 或 Mod 版权资产**。
-- 转换结果仅供个人学习研究与单机游玩，请尊重原 Mod 作者版权，勿未经授权二次分发转换后的车辆与赛道包。

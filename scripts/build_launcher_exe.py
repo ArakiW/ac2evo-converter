@@ -142,7 +142,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
     wchar_t exe_dir[MAX_PATH] = {{0}};
     DWORD len = GetModuleFileNameW(NULL, exe_dir, MAX_PATH);
     if (len == 0 || len >= MAX_PATH) {{
-        MessageBoxW(NULL, L"无法获取程序路径。", L"AC2EVO Converter", MB_OK | MB_ICONERROR);
+        MessageBoxW(NULL, L"Could not determine the program path.", L"AC2EVO Converter", MB_OK | MB_ICONERROR);
         return 1;
     }}
     wchar_t *slash = wcsrchr(exe_dir, L'\\');
@@ -154,7 +154,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
     if (!file_exists_w(pkg_check)) {{
         MessageBoxW(
             NULL,
-            L"未在当前目录找到 ac2evo 模块，请保持 AC2EVO_Converter.exe 位于转换器目录内（如需放桌面请右键创建快捷方式）。",
+            L"The ac2evo module was not found in this folder. Keep AC2EVO_Converter.exe inside the converter folder (to launch from the desktop, right-click it and create a shortcut).",
             L"AC2EVO Converter",
             MB_OK | MB_ICONERROR
         );
@@ -165,7 +165,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
     if (!resolve_pythonw(pyw, MAX_PATH)) {{
         MessageBoxW(
             NULL,
-            L"未找到 pythonw.exe，请先安装 Python 3。",
+            L"pythonw.exe was not found. Please install Python 3 first.",
             L"AC2EVO Converter",
             MB_OK | MB_ICONERROR
         );
@@ -207,7 +207,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
         &pi
     );
     if (!ok) {{
-        MessageBoxW(NULL, L"启动 ac2evo GUI 失败，请检查 Python 环境。", L"AC2EVO Converter", MB_OK | MB_ICONERROR);
+        MessageBoxW(NULL, L"Failed to start the ac2evo GUI. Please check your Python environment.", L"AC2EVO Converter", MB_OK | MB_ICONERROR);
         return 1;
     }}
     CloseHandle(pi.hThread);

@@ -576,7 +576,7 @@ class DynoPlotWidget(QWidget):
 
         if not self._live_pts:
             p.setPen(QColor(INK_DIM))
-            p.drawText(QRectF(pad_l, pad_t, pw, ph), Qt.AlignmentFlag.AlignCenter, "选择已安装车辆后显示实时马力机曲线")
+            p.drawText(QRectF(pad_l, pad_t, pw, ph), Qt.AlignmentFlag.AlignCenter, "Select an installed car to show its live dyno curve")
             p.end()
             return
 
@@ -648,7 +648,7 @@ class TrackMapWidget(QWidget):
         self._fast_pts: List[Tuple[float, float]] = []
         self._pit_pts: List[Tuple[float, float]] = []
         self._is_closed: bool = True
-        self._empty_text: str = "选择左侧任意 AC1 赛道实时渲染 fast_lane.ai 矢量赛道图"
+        self._empty_text: str = "Select an AC1 track on the left to draw its fast_lane.ai map"
 
     def set_spline(
         self,

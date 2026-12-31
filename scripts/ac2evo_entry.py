@@ -46,7 +46,7 @@ def main() -> int:
         from ac2evo.qt_studio import launch_qt_studio
         return launch_qt_studio(initial_sources=init_sources or None)
     except Exception:
-        _show_fatal_error(f"AC2EVO Converter 启动出错：\n\n{traceback.format_exc()}")
+        _show_fatal_error(f"AC2EVO Converter failed to start:\n\n{traceback.format_exc()}")
         return 1
 
 

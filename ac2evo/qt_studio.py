@@ -1,12 +1,12 @@
 """ac2evo Studio — 100% Pure Native Qt 6 Desktop Workbench (Zero Browser / Zero Edge / Zero WebView2).
 
 Six integrated Pit-Wall Telemetry stations:
-  1. 车辆转换 (AC1 Car -> AC EVO 0.10.0 Converter)
-  2. 赛道转换 (AC1 Track -> AC EVO Track + Non-Destructive Registry)
-  3. Mod 车库 (Installed Mod Library + Native Drag-and-Drop)
-  4. 3D 展厅 (Real-Time Hardware OpenGL 3.3 Core PBR Showroom)
-  5. 动力工坊 (Live Dual-Trace Dyno, Tuning, Tyre/Audio Swap & Variant Cloning)
-  6. 涂装材质 (PBR Material Editor & Custom Livery Replacement)
+  1. Car Converter (AC1 Car -> AC EVO 0.10.0 Converter)
+  2. Track Converter (AC1 Track -> AC EVO Track + Non-Destructive Registry)
+  3. Mod Library (Installed Mod Library + Native Drag-and-Drop)
+  4. 3D Showroom (Real-Time Hardware OpenGL 3.3 Core PBR Showroom)
+  5. Dyno & Tuning (Live Dual-Trace Dyno, Tuning, Tyre/Audio Swap & Variant Cloning)
+  6. Livery & PBR (PBR Material Editor & Custom Livery Replacement)
 """
 from __future__ import annotations
 
@@ -232,24 +232,24 @@ def _make_label(text: str, role: str = "") -> QLabel:
 class _CloneVariantDialog(QDialog):
     def __init__(self, src_id: str, src_name: str, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("克隆独立车辆变体")
+        self.setWindowTitle("Clone Independent Car Variant")
         self.setFixedWidth(430)
         lay = QVBoxLayout(self)
         lay.setSpacing(10)
-        lay.addWidget(_make_label("将基于当前车辆创建独立 .kspkg，可在游戏内与原厂版本并存。", "muted"))
+        lay.addWidget(_make_label("Creates a separate .kspkg from this car. Both versions appear in game.", "muted"))
 
         form = QFormLayout()
         form.setSpacing(8)
         self.in_id = QLineEdit(f"{src_id}_tuned")
         self.in_name = QLineEdit(f"{src_name} Tuned")
-        form.addRow("新变体 ID (小写/数字/下划线):", self.in_id)
-        form.addRow("游戏内显示名称:", self.in_name)
+        form.addRow("New variant ID (a-z, 0-9, _):", self.in_id)
+        form.addRow("In-game display name:", self.in_name)
         lay.addLayout(form)
 
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Ok)
-        btns.button(QDialogButtonBox.StandardButton.Ok).setText("创建变体")
+        btns.button(QDialogButtonBox.StandardButton.Ok).setText("Create Variant")
         btns.button(QDialogButtonBox.StandardButton.Ok).setProperty("role", "primary")
-        btns.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        btns.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancel")
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
         lay.addWidget(btns)
@@ -262,9 +262,9 @@ class _CloneVariantDialog(QDialog):
 class Ac2EvoStudioWindow(QMainWindow):
     def __init__(self, initial_sources: Optional[List[Path]] = None) -> None:
         super().__init__()
-        self.setWindowTitle(f"ac2evo Studio v{__version__} — Assetto Corsa EVO 原生转换与调校工程台")
+        self.setWindowTitle(f"ac2evo Studio v{__version__} — Assetto Corsa EVO Native Conversion & Tuning Workbench")
         self.resize(1420, 890)
-        self.setMinimumSize(1120, 700)
+        self.setMinimumSize(1240, 700)
         self.setAcceptDrops(True)
 
         ico_p = Path(__file__).resolve().parent / "assets" / "ac2evo.ico"
@@ -359,18 +359,18 @@ class Ac2EvoStudioWindow(QMainWindow):
         self.lbl_probe_evo = _make_label("● AC EVO", "probe")
         self.lbl_probe_sdk = _make_label("● SDK", "probe")
         self.lbl_probe_mods = _make_label("● MODS --", "probe")
-        self.lbl_probe_running = _make_label("AC EVO 运行中", "warnBadge")
+        self.lbl_probe_running = _make_label("AC EVO running", "warnBadge")
         self.lbl_probe_running.setVisible(False)
         for w in (self.lbl_probe_ac1, self.lbl_probe_evo, self.lbl_probe_sdk, self.lbl_probe_mods, self.lbl_probe_running):
             tlay.addWidget(w)
 
         tlay.addStretch(1)
 
-        btn_mods_dir = QPushButton("mods 目录")
+        btn_mods_dir = QPushButton("Mods Folder")
         btn_mods_dir.clicked.connect(self._open_mods_dir)
-        btn_sdk = QPushButton("官方 SDK")
+        btn_sdk = QPushButton("Official SDK")
         btn_sdk.clicked.connect(self._open_sdk)
-        btn_evo = QPushButton("▶ 启动 AC EVO")
+        btn_evo = QPushButton("▶ Launch AC EVO")
         btn_evo.setProperty("role", "outlineAmber")
         btn_evo.clicked.connect(self._launch_evo)
         tlay.addWidget(btn_mods_dir)
@@ -385,19 +385,19 @@ class Ac2EvoStudioWindow(QMainWindow):
 
         rail = QFrame()
         rail.setObjectName("StationRail")
-        rail.setFixedWidth(188)
+        rail.setFixedWidth(208)
         rlay = QVBoxLayout(rail)
         rlay.setContentsMargins(8, 10, 8, 10)
         rlay.setSpacing(4)
 
         self.rail_btns: Dict[str, QPushButton] = {}
         stations = [
-            ("cars", "车辆转换", "cars"),
-            ("tracks", "赛道转换", "tracks"),
-            ("library", "Mod 车库", "library"),
-            ("showroom", "3D 展厅", "showroom"),
-            ("tuning", "动力工坊", "tuning"),
-            ("livery", "涂装材质", "livery"),
+            ("cars", "Car Converter", "cars"),
+            ("tracks", "Track Converter", "tracks"),
+            ("library", "Mod Library", "library"),
+            ("showroom", "3D Showroom", "showroom"),
+            ("tuning", "Dyno & Tuning", "tuning"),
+            ("livery", "Livery & PBR", "livery"),
         ]
         for key, label, icon_k in stations:
             b = QPushButton(f"  {label}")
@@ -417,7 +417,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         jlay = QVBoxLayout(self.job_box)
         jlay.setContentsMargins(8, 7, 8, 7)
         jlay.setSpacing(4)
-        self.lbl_job_title = _make_label("任务进行中...", "muted")
+        self.lbl_job_title = _make_label("Task in progress...", "muted")
         self.lbl_job_title.setWordWrap(True)
         self.job_bar = QProgressBar()
         self.job_bar.setRange(0, 100)
@@ -429,12 +429,12 @@ class Ac2EvoStudioWindow(QMainWindow):
         drop_cue.setObjectName("RailDropCue")
         dclay = QVBoxLayout(drop_cue)
         dclay.setContentsMargins(8, 8, 8, 8)
-        lbl_dc = _make_label("支持直接拖入窗口\n.kspkg / .zip / 目录", "monoDim")
+        lbl_dc = _make_label("Drag & drop here:\n.kspkg / .zip / folder", "monoDim")
         lbl_dc.setAlignment(Qt.AlignmentFlag.AlignCenter)
         dclay.addWidget(lbl_dc)
         rlay.addWidget(drop_cue)
 
-        lbl_disc = _make_label("非完美，仅供参考与方便移植", "monoDim")
+        lbl_disc = _make_label("Not perfect: for reference\nand easier porting", "monoDim")
         lbl_disc.setAlignment(Qt.AlignmentFlag.AlignCenter)
         rlay.addWidget(lbl_disc)
 
@@ -454,7 +454,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         vbox.addLayout(body, 1)
 
         # Quiet Status Bar at bottom
-        self.status_bar_lbl = _make_label("就绪 — 纯原生 Qt 6 + OpenGL 3.3 引擎（无浏览器依赖）", "monoDim")
+        self.status_bar_lbl = _make_label("Ready — pure native Qt 6 + OpenGL 3.3 engine (no browser required)", "monoDim")
         self.status_bar_lbl.setContentsMargins(12, 3, 12, 3)
         self.status_bar_lbl.setStyleSheet(f"background-color: {BG_WELL}; border-top: 1px solid #2A323D;")
         vbox.addWidget(self.status_bar_lbl)
@@ -512,7 +512,7 @@ class Ac2EvoStudioWindow(QMainWindow):
                     self._load_car_for_livery(fc["id"])
 
     def _bootstrap_async(self) -> None:
-        self._set_status("正在扫描本地 AC1 车库、赛道库、已装 Mod 及官方资产目录...")
+        self._set_status("Scanning local AC1 cars, tracks, installed mods, and the official asset catalog...")
 
         def _load_all() -> Dict[str, Any]:
             cat = OfficialAssetCatalog(self.env)
@@ -535,7 +535,7 @@ class Ac2EvoStudioWindow(QMainWindow):
 
         w = _TaskWorker(_load_all)
         w.finished_ok.connect(self._on_bootstrap_done)
-        w.failed.connect(lambda err: self._set_status(f"初始化扫描警告: {err}"))
+        w.failed.connect(lambda err: self._set_status(f"Startup scan warning: {err}"))
         self._track_worker(w)
 
     def _on_bootstrap_done(self, data: Dict[str, Any]) -> None:
@@ -544,9 +544,9 @@ class Ac2EvoStudioWindow(QMainWindow):
         self.ac1_tracks = data["tracks"]
         self.installed_mods = data["mods"]
 
-        self.rail_btns["cars"].setText(f"  车辆转换  ({len(self.ac1_cars)})")
-        self.rail_btns["tracks"].setText(f"  赛道转换  ({len(self.ac1_tracks)})")
-        self.rail_btns["library"].setText(f"  Mod 车库  ({len(self.installed_mods)})")
+        self.rail_btns["cars"].setText(f"  Car Converter  ({len(self.ac1_cars)})")
+        self.rail_btns["tracks"].setText(f"  Track Converter  ({len(self.ac1_tracks)})")
+        self.rail_btns["library"].setText(f"  Mod Library  ({len(self.installed_mods)})")
         self._refresh_env_probes()
         self._populate_catalog_combos()
 
@@ -558,7 +558,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         self._render_liv_car_list()
         self._start_thumb_loader()
         self._set_status(
-            f"就绪 · AC1 车辆 {len(self.ac1_cars)} · AC1 赛道 {len(self.ac1_tracks)} · 已装 Mod {len(self.installed_mods)}"
+            f"Ready · AC1 cars {len(self.ac1_cars)} · AC1 tracks {len(self.ac1_tracks)} · Installed mods {len(self.installed_mods)}"
         )
 
     def _populate_catalog_combos(self) -> None:
@@ -566,20 +566,20 @@ class Ac2EvoStudioWindow(QMainWindow):
             return
         # Car converter audio combo
         self.opt_car_audio.clear()
-        self.opt_car_audio.addItem("AC1 原生声浪（推荐）", "native")
-        self.opt_car_audio.addItem("81 套官方声浪自动匹配", "official")
+        self.opt_car_audio.addItem("Native AC1 sound (recommended)", "native")
+        self.opt_car_audio.addItem("Auto-match from 81 official sound banks", "official")
         self.in_audio_swap.clear()
-        self.in_audio_swap.addItem("保持当前声浪不变", "")
+        self.in_audio_swap.addItem("Keep current sound", "")
         for ap in sorted(self.catalog.audio_presets, key=lambda x: x.car_id.lower()):
             lbl = ap.label or ap.car_id
-            self.opt_car_audio.addItem(f"指定官方: {lbl}", f"override:{ap.car_id}")
+            self.opt_car_audio.addItem(f"Official: {lbl}", f"override:{ap.car_id}")
             self.in_audio_swap.addItem(lbl, ap.car_id)
 
         # 351 Official Tyres for Workshop
         self.in_tyre_front.clear()
         self.in_tyre_rear.clear()
-        self.in_tyre_front.addItem("保持当前前轮配方", "")
-        self.in_tyre_rear.addItem("保持当前后轮配方", "")
+        self.in_tyre_front.addItem("Keep current front tyre", "")
+        self.in_tyre_rear.addItem("Keep current rear tyre", "")
         for t in self.catalog.tyres:
             label = f"[{t.category}] {Path(t.tyre_path).stem} ({int(t.width_mm)}mm / {int(t.rim_in)}\")"
             self.in_tyre_front.addItem(label, t.tyre_path)
@@ -603,18 +603,18 @@ class Ac2EvoStudioWindow(QMainWindow):
         clay.setSpacing(8)
 
         hdr = QHBoxLayout()
-        hdr.addWidget(_make_label("AC1 本地车库", "h2"))
+        hdr.addWidget(_make_label("AC1 Car Library", "h2"))
         hdr.addStretch(1)
-        b_dir = QPushButton("选目录")
+        b_dir = QPushButton("Folder...")
         b_dir.clicked.connect(self._pick_car_folder)
-        b_zip = QPushButton("选 ZIP")
+        b_zip = QPushButton("ZIP...")
         b_zip.clicked.connect(self._pick_car_zip)
         hdr.addWidget(b_dir)
         hdr.addWidget(b_zip)
         clay.addLayout(hdr)
 
         self.car_search = QLineEdit()
-        self.car_search.setPlaceholderText("筛选车名 / 品牌 / ID...")
+        self.car_search.setPlaceholderText("Filter by name / brand / ID...")
         self.car_search.textChanged.connect(self._render_ac1_car_list)
         clay.addWidget(self.car_search)
 
@@ -624,12 +624,12 @@ class Ac2EvoStudioWindow(QMainWindow):
         clay.addWidget(self.car_list, 1)
 
         ftr = QHBoxLayout()
-        self.lbl_car_sel = _make_label("已选 0 辆", "monoDim")
+        self.lbl_car_sel = _make_label("0 selected", "monoDim")
         ftr.addWidget(self.lbl_car_sel)
         ftr.addStretch(1)
-        b_all = QPushButton("全选")
+        b_all = QPushButton("Select All")
         b_all.clicked.connect(self.car_list.selectAll)
-        b_clr = QPushButton("清空")
+        b_clr = QPushButton("Clear")
         b_clr.clicked.connect(self.car_list.clearSelection)
         ftr.addWidget(b_all)
         ftr.addWidget(b_clr)
@@ -649,16 +649,16 @@ class Ac2EvoStudioWindow(QMainWindow):
         play = QVBoxLayout(prev_card)
         play.setContentsMargins(10, 10, 10, 10)
         play.setSpacing(8)
-        self.lbl_car_preview = QLabel("在左侧选择一辆或多辆 AC1 车辆\n或直接拖放车辆文件夹 / .zip 到窗口")
+        self.lbl_car_preview = QLabel("Select one or more AC1 cars on the left,\nor drop a car folder / .zip onto the window")
         self.lbl_car_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_car_preview.setMinimumHeight(210)
         self.lbl_car_preview.setStyleSheet(f"background-color:{BG_WELL}; border:1px solid #2A323D; color:{INK_DIM};")
         play.addWidget(self.lbl_car_preview, 1)
 
         pmeta = QHBoxLayout()
-        self.lbl_car_name = _make_label("未选择车辆", "h3")
+        self.lbl_car_name = _make_label("No car selected", "h3")
         self.lbl_car_tags = _make_label("", "monoDim")
-        self.btn_car_preview_3d = QPushButton("3D 展厅预览")
+        self.btn_car_preview_3d = QPushButton("Preview in 3D")
         self.btn_car_preview_3d.setEnabled(False)
         self.btn_car_preview_3d.clicked.connect(self._preview_selected_ac1_car_3d)
         pmeta.addWidget(self.lbl_car_name)
@@ -673,36 +673,36 @@ class Ac2EvoStudioWindow(QMainWindow):
         olay = QVBoxLayout(opt_card)
         olay.setContentsMargins(12, 12, 12, 12)
         olay.setSpacing(9)
-        olay.addWidget(_make_label("转换配置", "h3"))
+        olay.addWidget(_make_label("Conversion Settings", "h3"))
 
         form = QFormLayout()
         form.setSpacing(8)
         self.opt_car_skin = QComboBox()
-        self.opt_car_skin.addItem("自动默认涂装", "")
+        self.opt_car_skin.addItem("Default skin (auto)", "")
         self.opt_car_skin.currentIndexChanged.connect(self._reload_car_preview_img)
         self.opt_car_audio = QComboBox()
-        self.opt_car_audio.addItem("AC1 原生声浪（推荐）", "native")
-        self.opt_car_audio.addItem("81 套官方声浪自动匹配", "official")
+        self.opt_car_audio.addItem("Native AC1 sound (recommended)", "native")
+        self.opt_car_audio.addItem("Auto-match from 81 official sound banks", "official")
         self.opt_car_tex = QComboBox()
-        self.opt_car_tex.addItem("512 px（极速 / 小包体）", 512)
-        self.opt_car_tex.addItem("1024 px（推荐平衡）", 1024)
-        self.opt_car_tex.addItem("2048 px（高清晰度）", 2048)
+        self.opt_car_tex.addItem("512 px (fastest / small package)", 512)
+        self.opt_car_tex.addItem("1024 px (recommended balance)", 1024)
+        self.opt_car_tex.addItem("2048 px (high detail)", 2048)
         self.opt_car_tex.setCurrentIndex(1)
         self.opt_car_tyre = QComboBox()
-        self.opt_car_tyre.addItem("自动 3D 轮毂贴合（推荐）", "auto")
-        self.opt_car_tyre.addItem("保留 AC1 原厂一体轮组", "ac1")
-        self.opt_car_tyre.addItem("强制替换官方 EVO 轮胎", "evo")
-        form.addRow("涂装 (Skin):", self.opt_car_skin)
-        form.addRow("引擎声浪模式:", self.opt_car_audio)
-        form.addRow("贴图分辨率上限:", self.opt_car_tex)
-        form.addRow("轮胎贴合模式:", self.opt_car_tyre)
+        self.opt_car_tyre.addItem("Auto 3D rim fit (recommended)", "auto")
+        self.opt_car_tyre.addItem("Keep original AC1 wheel assembly", "ac1")
+        self.opt_car_tyre.addItem("Force official EVO tyres", "evo")
+        form.addRow("Skin:", self.opt_car_skin)
+        form.addRow("Engine sound:", self.opt_car_audio)
+        form.addRow("Max texture size:", self.opt_car_tex)
+        form.addRow("Tyre fit mode:", self.opt_car_tyre)
         olay.addLayout(form)
 
-        self.chk_car_ws = QCheckBox("同步导出官方 SDK 可编辑工程目录 (ACE-Modder\\mods)")
+        self.chk_car_ws = QCheckBox("Also export editable SDK project (ACE-Modder\\mods)")
         olay.addWidget(self.chk_car_ws)
         olay.addStretch(1)
 
-        self.btn_convert_cars = QPushButton("一键转换并安装到 Assetto Corsa EVO")
+        self.btn_convert_cars = QPushButton("Convert & Install to Assetto Corsa EVO")
         self.btn_convert_cars.setProperty("role", "primary")
         self.btn_convert_cars.setEnabled(False)
         self.btn_convert_cars.clicked.connect(self._run_convert_cars)
@@ -716,15 +716,15 @@ class Ac2EvoStudioWindow(QMainWindow):
         llay.setContentsMargins(10, 8, 10, 10)
         llay.setSpacing(6)
         lh = QHBoxLayout()
-        lh.addWidget(_make_label("转换管线输出", "h3"))
+        lh.addWidget(_make_label("Conversion Pipeline Output", "h3"))
         lh.addStretch(1)
-        self.lbl_car_job_state = _make_label("就绪", "monoDim")
+        self.lbl_car_job_state = _make_label("Ready", "monoDim")
         lh.addWidget(self.lbl_car_job_state)
         llay.addLayout(lh)
         self.car_log = QPlainTextEdit()
         self.car_log.setReadOnly(True)
         self.car_log.setStyleSheet('font-family: "Cascadia Mono", "Consolas", monospace; font-size: 11.5px;')
-        self.car_log.setPlainText("就绪。支持多选 AC1 车辆批量转换（原生 FMOD 2.03 声浪 + VehicleLight 车灯 + 轮毂同轴对齐）。")
+        self.car_log.setPlainText("Ready. Select multiple AC1 cars to batch convert (native FMOD 2.03 sound + VehicleLight lighting + coaxial wheel alignment).")
         llay.addWidget(self.car_log, 1)
         bench.addWidget(log_card, 8)
 
@@ -748,24 +748,24 @@ class Ac2EvoStudioWindow(QMainWindow):
     def _on_car_sel_changed(self) -> None:
         items = self.car_list.selectedItems()
         n = len(items)
-        self.lbl_car_sel.setText(f"已选 {n} 辆 / 共 {self.car_list.count()} 辆")
+        self.lbl_car_sel.setText(f"{n} selected / {self.car_list.count()} cars")
         self.btn_convert_cars.setEnabled(n > 0)
         if n == 0:
-            self.lbl_car_name.setText("未选择车辆")
+            self.lbl_car_name.setText("No car selected")
             self.lbl_car_tags.setText("")
             self.lbl_car_preview.setPixmap(QPixmap())
-            self.lbl_car_preview.setText("在左侧选择一辆或多辆 AC1 车辆\n或直接拖放车辆文件夹 / .zip 到窗口")
+            self.lbl_car_preview.setText("Select one or more AC1 cars on the left,\nor drop a car folder / .zip onto the window")
             self.btn_car_preview_3d.setEnabled(False)
             self.opt_car_skin.clear()
-            self.opt_car_skin.addItem("自动默认涂装", "")
+            self.opt_car_skin.addItem("Default skin (auto)", "")
             return
         car = items[0].data(Qt.ItemDataRole.UserRole)
-        self.lbl_car_name.setText(f"已批量选中 {n} 辆（首辆：{car['name']}）" if n > 1 else car["name"])
-        self.lbl_car_tags.setText(f"{car.get('brand') or car['id']}{' · AC1 原生声浪' if car.get('has_native_sfx') else ''}")
+        self.lbl_car_name.setText(f"{n} cars selected (first: {car['name']})" if n > 1 else car["name"])
+        self.lbl_car_tags.setText(f"{car.get('brand') or car['id']}{' · Native AC1 sound' if car.get('has_native_sfx') else ''}")
         self.btn_car_preview_3d.setEnabled(Path(car["path"]).is_dir())
         self.opt_car_skin.blockSignals(True)
         self.opt_car_skin.clear()
-        self.opt_car_skin.addItem("自动默认涂装", "")
+        self.opt_car_skin.addItem("Default skin (auto)", "")
         for sk in car.get("skins", []):
             self.opt_car_skin.addItem(sk, sk)
         self.opt_car_skin.setEnabled(n == 1)
@@ -797,7 +797,7 @@ class Ac2EvoStudioWindow(QMainWindow):
                 )
                 return
         self.lbl_car_preview.setPixmap(QPixmap())
-        self.lbl_car_preview.setText(f"{car['name']}\n（无本地 preview.jpg，可点击右下角「3D 展厅预览」）")
+        self.lbl_car_preview.setText(f"{car['name']}\n(No local preview.jpg. Click Preview in 3D at the bottom right.)")
 
     def _preview_selected_ac1_car_3d(self) -> None:
         items = self.car_list.selectedItems()
@@ -807,17 +807,17 @@ class Ac2EvoStudioWindow(QMainWindow):
         self.open_in_showroom("ac1", car["path"])
 
     def _pick_car_folder(self) -> None:
-        p = QFileDialog.getExistingDirectory(self, "选择 AC1 车辆文件夹")
+        p = QFileDialog.getExistingDirectory(self, "Select AC1 Car Folder")
         if p:
             self._add_external_car(Path(p))
 
     def _pick_car_zip(self) -> None:
-        p, _ = QFileDialog.getOpenFileName(self, "选择 AC1 车辆 .zip 包", "", "ZIP Archives (*.zip);;All Files (*.*)")
+        p, _ = QFileDialog.getOpenFileName(self, "Select AC1 Car .zip Archive", "", "ZIP Archives (*.zip);;All Files (*.*)")
         if p:
             self._add_external_car(Path(p))
 
     def _add_external_car(self, p: Path) -> None:
-        entry = {"id": p.stem, "path": str(p), "name": p.name, "brand": "外部来源", "skins": [], "has_native_sfx": False}
+        entry = {"id": p.stem, "path": str(p), "name": p.name, "brand": "External", "skins": [], "has_native_sfx": False}
         self.external_cars.insert(0, entry)
         self._render_ac1_car_list()
         if self.car_list.count() > 0:
@@ -840,7 +840,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         self.job_box.setVisible(True)
         self.job_bar.setValue(2)
         self.car_log.clear()
-        self.car_log.appendPlainText(f">>> 开始转换 {len(sources)} 辆 AC1 车辆...")
+        self.car_log.appendPlainText(f">>> Converting {len(sources)} AC1 car(s)...")
 
         def _work(progress_cb) -> List[str]:
             cat = self.catalog or OfficialAssetCatalog(self.env)
@@ -869,7 +869,7 @@ class Ac2EvoStudioWindow(QMainWindow):
                     self.showroom_cache.invalidate(res.car_id)
                     logs.append(f"[OK] {res.display_name} -> {res.kspkg_path.name} ({res.kspkg_size_mb} MB, {res.elapsed_sec}s)")
                 except EncryptedModError as enc:
-                    logs.append(f"[SKIP 加密] {src.name}: {enc}")
+                    logs.append(f"[SKIP encrypted] {src.name}: {enc}")
                 except Exception as exc:
                     logs.append(f"[FAIL] {src.name}: {exc}")
             return logs
@@ -890,7 +890,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         for ln in logs:
             self.car_log.appendPlainText(ln)
         self._finish_job_ui()
-        self.lbl_car_job_state.setText("转换完成")
+        self.lbl_car_job_state.setText("Conversion complete")
         self._reload_installed_mods()
 
     def _finish_job_ui(self) -> None:
@@ -916,18 +916,18 @@ class Ac2EvoStudioWindow(QMainWindow):
         clay.setSpacing(8)
 
         hdr = QHBoxLayout()
-        hdr.addWidget(_make_label("AC1 本地赛道库", "h2"))
+        hdr.addWidget(_make_label("AC1 Track Library", "h2"))
         hdr.addStretch(1)
-        b_dir = QPushButton("选目录")
+        b_dir = QPushButton("Folder...")
         b_dir.clicked.connect(self._pick_track_folder)
-        b_zip = QPushButton("选 ZIP")
+        b_zip = QPushButton("ZIP...")
         b_zip.clicked.connect(self._pick_track_zip)
         hdr.addWidget(b_dir)
         hdr.addWidget(b_zip)
         clay.addLayout(hdr)
 
         self.track_search = QLineEdit()
-        self.track_search.setPlaceholderText("筛选赛道名 / 国家 / ID...")
+        self.track_search.setPlaceholderText("Filter by name / country / ID...")
         self.track_search.textChanged.connect(self._render_ac1_track_list)
         clay.addWidget(self.track_search)
 
@@ -935,7 +935,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         self.track_list.itemSelectionChanged.connect(self._on_track_sel_changed)
         clay.addWidget(self.track_list, 1)
 
-        self.lbl_track_sel = _make_label("已选 0 条", "monoDim")
+        self.lbl_track_sel = _make_label("0 tracks", "monoDim")
         clay.addWidget(self.lbl_track_sel)
         lay.addWidget(col)
 
@@ -951,7 +951,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         mlay.setContentsMargins(10, 10, 10, 10)
         mlay.setSpacing(6)
         mh = QHBoxLayout()
-        self.lbl_track_title = _make_label("赛道矢量走线预览", "h3")
+        self.lbl_track_title = _make_label("Track Vector Line Preview", "h3")
         self.lbl_track_meta = _make_label("fast_lane.ai", "monoDim")
         mh.addWidget(self.lbl_track_title)
         mh.addStretch(1)
@@ -960,42 +960,42 @@ class Ac2EvoStudioWindow(QMainWindow):
 
         self.track_map_widget = TrackMapWidget()
         mlay.addWidget(self.track_map_widget, 1)
-        mlay.addWidget(_make_label("━ 琥珀: fast_lane.ai 理想赛车线   ━ 青色: pit_lane.ai 维修区   ● 绿点: 起终点", "monoDim"))
+        mlay.addWidget(_make_label("━ Amber: fast_lane.ai   ━ Cyan: pit_lane.ai   ● Green: start/finish", "monoDim"))
         top_split.addWidget(map_card, 11)
 
         opt_card = _make_panel("panel")
         olay = QVBoxLayout(opt_card)
         olay.setContentsMargins(12, 12, 12, 12)
         olay.setSpacing(9)
-        olay.addWidget(_make_label("赛道转换参数", "h3"))
+        olay.addWidget(_make_label("Track Conversion Settings", "h3"))
 
         form = QFormLayout()
         form.setSpacing(8)
         self.opt_track_layout = QComboBox()
         self.opt_track_layout.currentIndexChanged.connect(self._load_selected_track_spline)
         self.opt_track_cell = QComboBox()
-        self.opt_track_cell.addItem("180 m（精细剔除）", 180.0)
-        self.opt_track_cell.addItem("250 m（推荐平衡）", 250.0)
-        self.opt_track_cell.addItem("400 m（大块少 DrawCall）", 400.0)
+        self.opt_track_cell.addItem("180 m (fine culling)", 180.0)
+        self.opt_track_cell.addItem("250 m (recommended balance)", 250.0)
+        self.opt_track_cell.addItem("400 m (large chunks, fewer draw calls)", 400.0)
         self.opt_track_cell.setCurrentIndex(1)
         self.opt_track_tex = QComboBox()
-        self.opt_track_tex.addItem("512 px（极速导出）", 512)
-        self.opt_track_tex.addItem("1024 px（推荐）", 1024)
-        self.opt_track_tex.addItem("2048 px（高清晰度）", 2048)
+        self.opt_track_tex.addItem("512 px (fastest export)", 512)
+        self.opt_track_tex.addItem("1024 px (recommended)", 1024)
+        self.opt_track_tex.addItem("2048 px (high detail)", 2048)
         self.opt_track_tex.setCurrentIndex(1)
-        form.addRow("赛道布局 (Layout):", self.opt_track_layout)
-        form.addRow("空间分块尺寸:", self.opt_track_cell)
-        form.addRow("赛道贴图上限:", self.opt_track_tex)
+        form.addRow("Track layout:", self.opt_track_layout)
+        form.addRow("Spatial chunk size:", self.opt_track_cell)
+        form.addRow("Max texture size:", self.opt_track_tex)
         olay.addLayout(form)
 
-        self.chk_track_reg = QCheckBox("自动生成非破坏性赛道注册表 (ac2evo_tracks_registry.kspkg)")
+        self.chk_track_reg = QCheckBox("Build non-destructive registry (ac2evo_tracks_registry.kspkg)")
         self.chk_track_reg.setChecked(True)
-        self.chk_track_ws = QCheckBox("同步导出官方 SDK 赛道工程目录 (ACE-Modder\\mods)")
+        self.chk_track_ws = QCheckBox("Also export editable SDK track project (ACE-Modder\\mods)")
         olay.addWidget(self.chk_track_reg)
         olay.addWidget(self.chk_track_ws)
         olay.addStretch(1)
 
-        self.btn_convert_track = QPushButton("转换赛道并打包 KSPKG")
+        self.btn_convert_track = QPushButton("Convert Track & Package KSPKG")
         self.btn_convert_track.setProperty("role", "primary")
         self.btn_convert_track.setEnabled(False)
         self.btn_convert_track.clicked.connect(self._run_convert_track)
@@ -1006,11 +1006,11 @@ class Ac2EvoStudioWindow(QMainWindow):
         log_card = _make_panel("panel")
         llay = QVBoxLayout(log_card)
         llay.setContentsMargins(10, 8, 10, 10)
-        llay.addWidget(_make_label("赛道管线输出", "h3"))
+        llay.addWidget(_make_label("Track Pipeline Output", "h3"))
         self.track_log = QPlainTextEdit()
         self.track_log.setReadOnly(True)
         self.track_log.setStyleSheet('font-family: "Cascadia Mono", "Consolas", monospace; font-size: 11.5px;')
-        self.track_log.setPlainText("选择左侧 AC1 赛道即可预览 fast_lane.ai 矢量走线并转换为 AC EVO .track / .scene / 碰撞体 / AI 样条包。")
+        self.track_log.setPlainText("Select an AC1 track on the left to preview its fast_lane.ai line and convert it to an AC EVO .track / .scene / collider / AI spline package.")
         llay.addWidget(self.track_log, 1)
         bench.addWidget(log_card, 8)
 
@@ -1024,12 +1024,12 @@ class Ac2EvoStudioWindow(QMainWindow):
         for t in self.external_tracks + self.ac1_tracks:
             if q and q not in t["id"].lower() and q not in t["name"].lower() and q not in t.get("country", "").lower():
                 continue
-            ly_str = f" · {len(t.get('layouts', []))} 布局" if len(t.get("layouts", [])) > 1 else ""
+            ly_str = f" · {len(t.get('layouts', []))} layouts" if len(t.get("layouts", [])) > 1 else ""
             it = QListWidgetItem(f"{t['name']}{ly_str}\n{t.get('country') or 'Circuit'} · {t.get('length_m', 0)}m · {t.get('pitboxes', 0)} pit")
             it.setData(Qt.ItemDataRole.UserRole, t)
             self.track_list.addItem(it)
         self.track_list.blockSignals(False)
-        self.lbl_track_sel.setText(f"共 {self.track_list.count()} 条赛道")
+        self.lbl_track_sel.setText(f"{self.track_list.count()} tracks")
 
     def _on_track_sel_changed(self) -> None:
         items = self.track_list.selectedItems()
@@ -1041,7 +1041,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         self.opt_track_layout.blockSignals(True)
         self.opt_track_layout.clear()
         for ly in tr.get("layouts") or [{"id": "", "name": tr["name"]}]:
-            self.opt_track_layout.addItem(ly["name"] or "默认布局", ly["id"])
+            self.opt_track_layout.addItem(ly["name"] or "Default layout", ly["id"])
         self.opt_track_layout.blockSignals(False)
         self._load_selected_track_spline()
 
@@ -1057,8 +1057,8 @@ class Ac2EvoStudioWindow(QMainWindow):
         sp = read_ac1_ai_spline(fl)
         psp = read_ac1_ai_spline(pl)
         if sp is None:
-            self.track_map_widget.set_spline([], [], empty_text="该布局无 fast_lane.ai 文件（仍可正常转换静态场景与碰撞体）")
-            self.lbl_track_meta.setText("无 AI 样条")
+            self.track_map_widget.set_spline([], [], empty_text="This layout has no fast_lane.ai\n(static scene and colliders can still be converted)")
+            self.lbl_track_meta.setText("No AI spline")
             return
         step = max(1, len(sp.points) // 260)
         fpts = [(float(p[0]), float(p[2])) for p in sp.points[::step]]
@@ -1067,20 +1067,20 @@ class Ac2EvoStudioWindow(QMainWindow):
             pstep = max(1, len(psp.points) // 120)
             ppts = [(float(p[0]), float(p[2])) for p in psp.points[::pstep]]
         self.track_map_widget.set_spline(fpts, ppts, sp.is_closed)
-        self.lbl_track_meta.setText(f"{int(round(sp.total_length_m))} m · {len(sp.points)} AI 点 · {'闭合赛道' if sp.is_closed else '点对点'}")
+        self.lbl_track_meta.setText(f"{int(round(sp.total_length_m))} m · {len(sp.points)} AI points · {'closed circuit' if sp.is_closed else 'point-to-point'}")
 
     def _pick_track_folder(self) -> None:
-        p = QFileDialog.getExistingDirectory(self, "选择 AC1 赛道文件夹")
+        p = QFileDialog.getExistingDirectory(self, "Select AC1 Track Folder")
         if p:
             self._add_external_track(Path(p))
 
     def _pick_track_zip(self) -> None:
-        p, _ = QFileDialog.getOpenFileName(self, "选择 AC1 赛道 .zip 包", "", "ZIP Archives (*.zip);;All Files (*.*)")
+        p, _ = QFileDialog.getOpenFileName(self, "Select AC1 Track .zip Archive", "", "ZIP Archives (*.zip);;All Files (*.*)")
         if p:
             self._add_external_track(Path(p))
 
     def _add_external_track(self, p: Path) -> None:
-        entry = {"id": p.stem, "path": str(p), "name": p.name, "country": "外部赛道", "length_m": 0, "pitboxes": 16, "layouts": [{"id": "", "name": p.name}]}
+        entry = {"id": p.stem, "path": str(p), "name": p.name, "country": "External track", "length_m": 0, "pitboxes": 16, "layouts": [{"id": "", "name": p.name}]}
         self.external_tracks.insert(0, entry)
         self._render_ac1_track_list()
         if self.track_list.count() > 0:
@@ -1102,7 +1102,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         self.job_box.setVisible(True)
         self.job_bar.setValue(2)
         self.track_log.clear()
-        self.track_log.appendPlainText(f">>> 开始转换赛道：{tr['name']} ...")
+        self.track_log.appendPlainText(f">>> Converting track: {tr['name']} ...")
 
         def _work(progress_cb):
             return convert_ac1_track_to_evo(
@@ -1144,11 +1144,11 @@ class Ac2EvoStudioWindow(QMainWindow):
         lay.setSpacing(10)
 
         hdr = QHBoxLayout()
-        hdr.addWidget(_make_label("已安装 Mod 车库 (Saved Games\\ACE\\mods)", "h2"))
+        hdr.addWidget(_make_label("Installed Mods (Saved Games\\ACE\\mods)", "h2"))
         hdr.addStretch(1)
 
         self._lib_seg_btns: Dict[str, QPushButton] = {}
-        for k, txt in (("all", "全部"), ("car", "车辆"), ("track", "赛道"), ("disabled", "已停用")):
+        for k, txt in (("all", "All"), ("car", "Cars"), ("track", "Tracks"), ("disabled", "Disabled")):
             b = QPushButton(txt)
             b.setProperty("role", "seg")
             b.setCheckable(True)
@@ -1158,12 +1158,12 @@ class Ac2EvoStudioWindow(QMainWindow):
             self._lib_seg_btns[k] = b
 
         self.lib_search = QLineEdit()
-        self.lib_search.setPlaceholderText("检索已装 Mod...")
+        self.lib_search.setPlaceholderText("Search installed mods...")
         self.lib_search.setFixedWidth(210)
         self.lib_search.textChanged.connect(self._render_mod_grid)
         hdr.addWidget(self.lib_search)
 
-        b_ref = QPushButton("刷新")
+        b_ref = QPushButton("Refresh")
         b_ref.clicked.connect(self._reload_installed_mods)
         hdr.addWidget(b_ref)
         lay.addLayout(hdr)
@@ -1196,7 +1196,7 @@ class Ac2EvoStudioWindow(QMainWindow):
 
     def _on_mods_reloaded(self, mods: List[Dict[str, Any]]) -> None:
         self.installed_mods = mods
-        self.rail_btns["library"].setText(f"  Mod 车库  ({len(mods)})")
+        self.rail_btns["library"].setText(f"  Mod Library  ({len(mods)})")
         self._refresh_env_probes()
         self._render_mod_grid()
         self._render_sr_list()
@@ -1292,7 +1292,7 @@ class Ac2EvoStudioWindow(QMainWindow):
             brow = QHBoxLayout()
             brow.setSpacing(4)
             if not m["enabled"]:
-                b_off = _make_label("已停用", "badge")
+                b_off = _make_label("Disabled", "badge")
                 b_off.setProperty("kind", "off")
                 brow.addWidget(b_off)
             for btxt in (m.get("badges") or [])[:3]:
@@ -1305,28 +1305,28 @@ class Ac2EvoStudioWindow(QMainWindow):
             # Action buttons
             arow = QHBoxLayout()
             arow.setSpacing(4)
-            b_tog = QPushButton("停用" if m["enabled"] else "启用")
-            b_tog.setStyleSheet("padding:3px 7px; font-size:11.5px;")
+            b_tog = QPushButton("Disable" if m["enabled"] else "Enable")
+            b_tog.setStyleSheet("padding:3px 5px; font-size:11.5px;")
             b_tog.clicked.connect(lambda _c=False, md=m: self._toggle_mod(md))
             arow.addWidget(b_tog)
 
             if m["kind"] == "car" and m["enabled"]:
                 b_3d = QPushButton("3D")
-                b_3d.setStyleSheet("padding:3px 7px; font-size:11.5px;")
+                b_3d.setStyleSheet("padding:3px 5px; font-size:11.5px;")
                 b_3d.clicked.connect(lambda _c=False, mid=m["id"]: self.open_in_showroom("evo", mid))
-                b_tn = QPushButton("调校")
-                b_tn.setStyleSheet("padding:3px 7px; font-size:11.5px;")
+                b_tn = QPushButton("Tune")
+                b_tn.setStyleSheet("padding:3px 5px; font-size:11.5px;")
                 b_tn.clicked.connect(lambda _c=False, mid=m["id"]: (self.switch_station("tuning"), self._load_car_for_tuning(mid)))
-                b_lv = QPushButton("涂装")
-                b_lv.setStyleSheet("padding:3px 7px; font-size:11.5px;")
+                b_lv = QPushButton("Livery")
+                b_lv.setStyleSheet("padding:3px 5px; font-size:11.5px;")
                 b_lv.clicked.connect(lambda _c=False, mid=m["id"]: (self.switch_station("livery"), self._load_car_for_livery(mid)))
                 arow.addWidget(b_3d)
                 arow.addWidget(b_tn)
                 arow.addWidget(b_lv)
 
-            b_del = QPushButton("删")
+            b_del = QPushButton("Delete")
             b_del.setProperty("role", "danger")
-            b_del.setStyleSheet("padding:3px 7px; font-size:11.5px;")
+            b_del.setStyleSheet("padding:3px 5px; font-size:11.5px;")
             b_del.clicked.connect(lambda _c=False, md=m: self._delete_mod(md))
             arow.addWidget(b_del)
             inner.addLayout(arow)
@@ -1338,17 +1338,17 @@ class Ac2EvoStudioWindow(QMainWindow):
 
     def _toggle_mod(self, m: Dict[str, Any]) -> None:
         toggle_mod_enabled(m["id"], not m["enabled"], self.env)
-        self._set_status(f"{m['display_name']} 已{'停用' if m['enabled'] else '启用'}")
+        self._set_status(f"{m['display_name']} {'disabled' if m['enabled'] else 'enabled'}")
         self._reload_installed_mods()
 
     def _delete_mod(self, m: Dict[str, Any]) -> None:
-        ans = QMessageBox.question(self, "确认删除", f"确定永久删除 {m['display_name']} ({m['id']}.kspkg) 吗？")
+        ans = QMessageBox.question(self, "Confirm Delete", f"Permanently delete {m['display_name']} ({m['id']}.kspkg)?")
         if ans != QMessageBox.StandardButton.Yes:
             return
         delete_installed_mod(m["id"], self.env)
         self.showroom_cache.invalidate(m["id"])
         self._thumb_pixmaps.pop(m["id"], None)
-        self._set_status(f"已删除 {m['display_name']}")
+        self._set_status(f"Deleted {m['display_name']}")
         self._reload_installed_mods()
 
     # ======================================================================
@@ -1369,21 +1369,21 @@ class Ac2EvoStudioWindow(QMainWindow):
         clay.setSpacing(8)
 
         hdr = QHBoxLayout()
-        hdr.addWidget(_make_label("3D 展厅车辆", "h2"))
+        hdr.addWidget(_make_label("Showroom Cars", "h2"))
         hdr.addStretch(1)
-        b_rel = QPushButton("重载")
+        b_rel = QPushButton("Reload")
         b_rel.clicked.connect(lambda: self.open_in_showroom(self._sr_active_source or "evo", self._sr_active_id, force=True) if self._sr_active_id else None)
         hdr.addWidget(b_rel)
         clay.addLayout(hdr)
 
         src_row = QHBoxLayout()
         src_row.setSpacing(4)
-        self.btn_sr_evo = QPushButton("已装 EVO Mod")
+        self.btn_sr_evo = QPushButton("EVO Mods")
         self.btn_sr_evo.setProperty("role", "seg")
         self.btn_sr_evo.setCheckable(True)
         self.btn_sr_evo.setChecked(True)
         self.btn_sr_evo.clicked.connect(lambda: self._set_sr_source("evo"))
-        self.btn_sr_ac1 = QPushButton("AC1 本地车库")
+        self.btn_sr_ac1 = QPushButton("AC1 Library")
         self.btn_sr_ac1.setProperty("role", "seg")
         self.btn_sr_ac1.setCheckable(True)
         self.btn_sr_ac1.clicked.connect(lambda: self._set_sr_source("ac1"))
@@ -1392,7 +1392,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         clay.addLayout(src_row)
 
         self.sr_search = QLineEdit()
-        self.sr_search.setPlaceholderText("筛选车名 / 品牌 / ID...")
+        self.sr_search.setPlaceholderText("Filter by name / brand / ID...")
         self.sr_search.textChanged.connect(self._render_sr_list)
         clay.addWidget(self.sr_search)
 
@@ -1401,10 +1401,10 @@ class Ac2EvoStudioWindow(QMainWindow):
         clay.addWidget(self.sr_list, 1)
 
         ftr = QHBoxLayout()
-        self.lbl_sr_count = _make_label("0 辆可预览", "monoDim")
+        self.lbl_sr_count = _make_label("0 cars", "monoDim")
         ftr.addWidget(self.lbl_sr_count)
         ftr.addStretch(1)
-        ftr.addWidget(_make_label("拖拽旋转 · 滚轮缩放", "monoDim"))
+        ftr.addWidget(_make_label("Drag: orbit · Wheel: zoom", "monoDim"))
         clay.addLayout(ftr)
         lay.addWidget(col)
 
@@ -1424,7 +1424,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         title_col.setSpacing(1)
         t_top = QHBoxLayout()
         t_top.setSpacing(7)
-        self.lbl_sr_title = _make_label("请选择左侧车辆加载实时 OpenGL 3.3 3D 展厅", "h3")
+        self.lbl_sr_title = _make_label("Select a car on the left to load the 3D showroom", "h3")
         self.lbl_sr_pill = _make_label("OPENGL 3.3", "badge")
         self.lbl_sr_pill.setProperty("kind", "sfx")
         self.lbl_sr_fps = _make_label("-- FPS", "monoDim")
@@ -1433,12 +1433,12 @@ class Ac2EvoStudioWindow(QMainWindow):
         t_top.addWidget(self.lbl_sr_fps)
         t_top.addStretch(1)
         title_col.addLayout(t_top)
-        self.lbl_sr_telemetry = _make_label("左键拖拽旋转 · 右键平移 · 滚轮缩放 · 双击重置机位", "monoDim")
+        self.lbl_sr_telemetry = _make_label("LMB: orbit · RMB: pan · Wheel: zoom · Double-click: reset", "monoDim")
         title_col.addWidget(self.lbl_sr_telemetry)
         hlay.addLayout(title_col, 1)
 
         self._sr_cam_btns: Dict[str, QPushButton] = {}
-        for cid, clbl in (("hero", "3/4 展厅"), ("side", "正侧"), ("front", "车头"), ("rear", "车尾"), ("top", "俯视"), ("cockpit", "座舱")):
+        for cid, clbl in (("hero", "3/4"), ("side", "Side"), ("front", "Front"), ("rear", "Rear"), ("top", "Top"), ("cockpit", "Cockpit")):
             cb = QPushButton(clbl)
             cb.setProperty("role", "toggle")
             cb.setCheckable(True)
@@ -1463,29 +1463,29 @@ class Ac2EvoStudioWindow(QMainWindow):
 
         r1 = QHBoxLayout()
         r1.setSpacing(6)
-        self.btn_sr_spin = QPushButton("转台自转")
+        self.btn_sr_spin = QPushButton("Turntable")
         self.btn_sr_spin.setProperty("role", "toggle")
         self.btn_sr_spin.setCheckable(True)
         self.btn_sr_spin.setChecked(True)
         self.btn_sr_spin.toggled.connect(lambda v: setattr(self.gl_showroom, "auto_spin", v))
 
-        self.btn_sr_wheel = QPushButton("轮毂旋转")
+        self.btn_sr_wheel = QPushButton("Wheel Spin")
         self.btn_sr_wheel.setProperty("role", "toggle")
         self.btn_sr_wheel.setCheckable(True)
         self.btn_sr_wheel.toggled.connect(self._on_sr_wheel_spin_toggled)
 
-        self.btn_sr_lights = QPushButton("车灯开关")
+        self.btn_sr_lights = QPushButton("Lights")
         self.btn_sr_lights.setProperty("role", "toggle")
         self.btn_sr_lights.setCheckable(True)
         self.btn_sr_lights.setChecked(True)
         self.btn_sr_lights.toggled.connect(self._on_sr_lights_toggled)
 
-        self.btn_sr_wire = QPushButton("线框检查")
+        self.btn_sr_wire = QPushButton("Wireframe")
         self.btn_sr_wire.setProperty("role", "toggle")
         self.btn_sr_wire.setCheckable(True)
         self.btn_sr_wire.toggled.connect(lambda v: (setattr(self.gl_showroom, "wireframe", v), self.gl_showroom.update()))
 
-        self.btn_sr_int = QPushButton("座舱内饰")
+        self.btn_sr_int = QPushButton("Interior")
         self.btn_sr_int.setProperty("role", "toggle")
         self.btn_sr_int.setCheckable(True)
         self.btn_sr_int.setChecked(True)
@@ -1495,7 +1495,7 @@ class Ac2EvoStudioWindow(QMainWindow):
             r1.addWidget(b)
 
         r1.addSpacing(8)
-        r1.addWidget(_make_label("前轮转向", "muted"))
+        r1.addWidget(_make_label("Steer", "muted"))
         self.sr_steer_slider = QSlider(Qt.Orientation.Horizontal)
         self.sr_steer_slider.setRange(-32, 32)
         self.sr_steer_slider.setValue(0)
@@ -1509,21 +1509,21 @@ class Ac2EvoStudioWindow(QMainWindow):
         r1.addStretch(1)
 
         self.sr_env_combo = QComboBox()
-        self.sr_env_combo.addItem("暗棚影室光", 0)
-        self.sr_env_combo.addItem("维修区暖光", 1)
-        self.sr_env_combo.addItem("正午日光场", 2)
+        self.sr_env_combo.addItem("Dark Studio", 0)
+        self.sr_env_combo.addItem("Pit Garage", 1)
+        self.sr_env_combo.addItem("Midday Sun", 2)
         self.sr_env_combo.currentIndexChanged.connect(
             lambda _i: (setattr(self.gl_showroom, "env_mode", int(self.sr_env_combo.currentData() or 0)), self.gl_showroom.update())
         )
         r1.addWidget(self.sr_env_combo)
 
-        self.btn_sr_jump_tune = QPushButton("动力工坊")
+        self.btn_sr_jump_tune = QPushButton("Tuning")
         self.btn_sr_jump_tune.setEnabled(False)
         self.btn_sr_jump_tune.clicked.connect(lambda: (self.switch_station("tuning"), self._load_car_for_tuning(self._sr_active_id)) if self._sr_active_id else None)
-        self.btn_sr_jump_liv = QPushButton("涂装材质")
+        self.btn_sr_jump_liv = QPushButton("Livery")
         self.btn_sr_jump_liv.setEnabled(False)
         self.btn_sr_jump_liv.clicked.connect(lambda: (self.switch_station("livery"), self._load_car_for_livery(self._sr_active_id)) if self._sr_active_id else None)
-        self.btn_sr_jump_conv = QPushButton("转入一键转换")
+        self.btn_sr_jump_conv = QPushButton("Convert This Car")
         self.btn_sr_jump_conv.setProperty("role", "primary")
         self.btn_sr_jump_conv.setVisible(False)
         self.btn_sr_jump_conv.clicked.connect(self._jump_sr_ac1_to_convert)
@@ -1535,7 +1535,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         # Material Highlight Chip Strip
         r2 = QHBoxLayout()
         r2.setSpacing(8)
-        r2.addWidget(_make_label("材质高亮检查", "monoDim"))
+        r2.addWidget(_make_label("Highlight material", "monoDim"))
         mat_scroll = QScrollArea()
         mat_scroll.setFixedHeight(32)
         mat_scroll.setWidgetResizable(True)
@@ -1582,7 +1582,7 @@ class Ac2EvoStudioWindow(QMainWindow):
             if self._sr_active_source == self._sr_source and self._sr_active_id == it_d["id"]:
                 item.setSelected(True)
             shown += 1
-        self.lbl_sr_count.setText(f"{shown} 辆可预览")
+        self.lbl_sr_count.setText(f"{shown} cars")
 
     def _on_sr_item_clicked(self, item: QListWidgetItem) -> None:
         cid = item.data(Qt.ItemDataRole.UserRole)
@@ -1624,8 +1624,8 @@ class Ac2EvoStudioWindow(QMainWindow):
         else:
             self._render_sr_list()
 
-        self.lbl_sr_title.setText(f"正在解析 3D 模型与 PBR 材质 ({Path(item_id).name})...")
-        self.lbl_sr_telemetry.setText("正在加载几何缓冲与纹理...")
+        self.lbl_sr_title.setText(f"Reading 3D model and PBR materials ({Path(item_id).name})...")
+        self.lbl_sr_telemetry.setText("Loading geometry buffers and textures...")
 
         key = f"{src}:{item_id}"
         if not force:
@@ -1641,7 +1641,7 @@ class Ac2EvoStudioWindow(QMainWindow):
 
         w = _TaskWorker(_extract)
         w.finished_ok.connect(self._apply_showroom_scene)
-        w.failed.connect(lambda err: (self.lbl_sr_title.setText("3D 模型加载失败"), self.lbl_sr_telemetry.setText(err), self._set_status(f"3D 加载失败: {err}")))
+        w.failed.connect(lambda err: (self.lbl_sr_title.setText("Failed to load 3D model"), self.lbl_sr_telemetry.setText(err), self._set_status(f"3D load failed: {err}")))
         self._track_worker(w)
 
     def _apply_showroom_scene(self, scene: ShowroomScene) -> None:
@@ -1663,15 +1663,15 @@ class Ac2EvoStudioWindow(QMainWindow):
         self.gl_showroom.steer_deg = float(cur_st)
 
         self.lbl_sr_title.setText(m["display_name"])
-        self.lbl_sr_pill.setText("AC EVO .KSPKG" if is_evo else "AC1 .KN5 原车")
+        self.lbl_sr_pill.setText("AC EVO .KSPKG" if is_evo else "AC1 .KN5 ORIGINAL")
         self.lbl_sr_pill.setProperty("kind", "sfx" if is_evo else "lcd")
         self.lbl_sr_pill.style().unpolish(self.lbl_sr_pill)
         self.lbl_sr_pill.style().polish(self.lbl_sr_pill)
         has_popup = int(st.get("popup_bones", 0)) > 0
-        self.btn_sr_lights.setText("车灯 / 跳灯开关" if has_popup else "车灯开关")
-        popup_tag = f" · 跳灯×{st['popup_bones']}" if has_popup else ""
+        self.btn_sr_lights.setText("Pop-up Lights" if has_popup else "Lights")
+        popup_tag = f" · pop-ups×{st['popup_bones']}" if has_popup else ""
         self.lbl_sr_telemetry.setText(
-            f"{st['tris']:,} tris · {st['verts']:,} verts · {st['materials']} mats · {st['textures']} tex{popup_tag} · 轴距 {b['wheelbase_m']:.2f}m · 轮距 {b['track_m']:.2f}m"
+            f"{st['tris']:,} tris · {st['verts']:,} verts · {st['materials']} mats · {st['textures']} tex{popup_tag} · WB {b['wheelbase_m']:.2f}m · track {b['track_m']:.2f}m"
         )
 
         self.btn_sr_jump_tune.setVisible(is_evo)
@@ -1697,7 +1697,7 @@ class Ac2EvoStudioWindow(QMainWindow):
             self._sr_mat_lay.addWidget(ch)
             self._sr_mat_buttons.append(ch)
         self._sr_mat_lay.addStretch(1)
-        self._set_status(f"3D 展厅已加载 {m['display_name']} ({st['tris']:,} tris)")
+        self._set_status(f"3D showroom loaded {m['display_name']} ({st['tris']:,} tris)")
 
     def _toggle_mat_highlight(self, mat_idx: int, checked: bool, active_btn: QPushButton) -> None:
         for b in self._sr_mat_buttons:
@@ -1730,14 +1730,14 @@ class Ac2EvoStudioWindow(QMainWindow):
         clay.setContentsMargins(10, 10, 10, 10)
         clay.setSpacing(8)
         hdr = QHBoxLayout()
-        hdr.addWidget(_make_label("选择已装车辆", "h2"))
+        hdr.addWidget(_make_label("Installed Cars", "h2"))
         hdr.addStretch(1)
-        b_rf = QPushButton("刷新")
+        b_rf = QPushButton("Refresh")
         b_rf.clicked.connect(self._reload_installed_mods)
         hdr.addWidget(b_rf)
         clay.addLayout(hdr)
         self.tune_search = QLineEdit()
-        self.tune_search.setPlaceholderText("检索可调校车辆...")
+        self.tune_search.setPlaceholderText("Search tunable cars...")
         self.tune_search.textChanged.connect(self._render_tune_car_list)
         clay.addWidget(self.tune_search)
         self.tune_list = QListWidget()
@@ -1756,22 +1756,22 @@ class Ac2EvoStudioWindow(QMainWindow):
         top = QHBoxLayout()
         tc = QVBoxLayout()
         tc.setSpacing(2)
-        self.lbl_tune_title = _make_label("请选择一辆已安装车辆", "h2")
-        self.lbl_tune_sub = _make_label("点击左侧车辆加载实时马力机曲线与完整底盘物理参数", "monoDim")
+        self.lbl_tune_title = _make_label("Select an installed car", "h2")
+        self.lbl_tune_sub = _make_label("Pick a car to load its dyno curve and physics", "monoDim")
         tc.addWidget(self.lbl_tune_title)
         tc.addWidget(self.lbl_tune_sub)
         top.addLayout(tc, 1)
 
-        self.btn_tune_3d = QPushButton("3D 展厅")
+        self.btn_tune_3d = QPushButton("3D Showroom")
         self.btn_tune_3d.setEnabled(False)
         self.btn_tune_3d.clicked.connect(lambda: self.open_in_showroom("evo", self._tune_mod_id) if self._tune_mod_id else None)
-        self.btn_tune_clone = QPushButton("克隆变体")
+        self.btn_tune_clone = QPushButton("Clone Variant")
         self.btn_tune_clone.setEnabled(False)
         self.btn_tune_clone.clicked.connect(self._open_clone_dialog)
-        self.btn_tune_restore = QPushButton("恢复原厂备份")
+        self.btn_tune_restore = QPushButton("Restore Stock")
         self.btn_tune_restore.setEnabled(False)
         self.btn_tune_restore.clicked.connect(self._restore_tune_backup)
-        self.btn_tune_save = QPushButton("写入 .kspkg 保存调校")
+        self.btn_tune_save = QPushButton("Save Tuning to .kspkg")
         self.btn_tune_save.setProperty("role", "primary")
         self.btn_tune_save.setEnabled(False)
         self.btn_tune_save.clicked.connect(self._save_tuning)
@@ -1796,12 +1796,12 @@ class Ac2EvoStudioWindow(QMainWindow):
             rrow.addLayout(box)
             return val
 
-        self.lbl_dyno_hp = _readout("峰值马力", "readoutAmber")
-        self.lbl_dyno_tq = _readout("峰值扭矩", "readoutCyan")
-        self.lbl_dyno_pwr = _readout("推重比", "readoutInk")
-        self.lbl_dyno_red = _readout("断油红线", "readoutInk")
+        self.lbl_dyno_hp = _readout("Peak Power", "readoutAmber")
+        self.lbl_dyno_tq = _readout("Peak Torque", "readoutCyan")
+        self.lbl_dyno_pwr = _readout("Power/Weight", "readoutInk")
+        self.lbl_dyno_red = _readout("Redline", "readoutInk")
         rrow.addStretch(1)
-        rrow.addWidget(_make_label("━ 马力 (HP)   ━ 扭矩 (Nm)   ┄ 原厂基准", "monoDim"))
+        rrow.addWidget(_make_label("━ Power (HP)   ━ Torque (Nm)   ┄ Stock baseline", "monoDim"))
         dlay.addLayout(rrow)
 
         self.dyno_plot = DynoPlotWidget()
@@ -1817,11 +1817,11 @@ class Ac2EvoStudioWindow(QMainWindow):
         c1l = QVBoxLayout(c1)
         c1l.setContentsMargins(12, 10, 12, 12)
         c1l.setSpacing(8)
-        c1l.addWidget(_make_label("动力与增压", "h3"))
+        c1l.addWidget(_make_label("Power & Boost", "h3"))
 
-        self.sl_pwr, self.lbl_pwr = self._make_slider_row(c1l, "动力倍率 (Power Mult)", 50, 250, 100, lambda v: f"{v/100:.2f}×")
-        self.sl_red, self.lbl_red = self._make_slider_row(c1l, "断油红线 (Redline)", 4000, 18000, 8000, lambda v: f"{v} RPM", step=100)
-        self.sl_bst, self.lbl_bst = self._make_slider_row(c1l, "涡轮增压值 (Boost)", 0, 350, 0, lambda v: f"{v/100:.2f} bar", step=5)
+        self.sl_pwr, self.lbl_pwr = self._make_slider_row(c1l, "Power Multiplier", 50, 250, 100, lambda v: f"{v/100:.2f}×")
+        self.sl_red, self.lbl_red = self._make_slider_row(c1l, "Redline", 4000, 18000, 8000, lambda v: f"{v} RPM", step=100)
+        self.sl_bst, self.lbl_bst = self._make_slider_row(c1l, "Turbo Boost", 0, 350, 0, lambda v: f"{v/100:.2f} bar", step=5)
         for sl in (self.sl_pwr, self.sl_red, self.sl_bst):
             sl.valueChanged.connect(self._recompute_live_dyno)
 
@@ -1830,8 +1830,8 @@ class Ac2EvoStudioWindow(QMainWindow):
         self.in_traction.addItems(["RWD", "FWD", "AWD"])
         self.in_final = QDoubleSpinBox()
         self.in_final.setRange(1.8, 7.5); self.in_final.setSingleStep(0.05); self.in_final.setDecimals(3)
-        f1.addRow("驱动形式:", self.in_traction)
-        f1.addRow("主减速比:", self.in_final)
+        f1.addRow("Drivetrain:", self.in_traction)
+        f1.addRow("Final drive:", self.in_final)
         c1l.addLayout(f1)
         c1l.addStretch(1)
         rig.addWidget(c1, 1)
@@ -1841,7 +1841,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         c2l = QVBoxLayout(c2)
         c2l.setContentsMargins(12, 10, 12, 12)
         c2l.setSpacing(8)
-        c2l.addWidget(_make_label("底盘、刹车与转向", "h3"))
+        c2l.addWidget(_make_label("Chassis, Brakes & Steering", "h3"))
         f2 = QFormLayout()
         self.in_mass = QDoubleSpinBox(); self.in_mass.setRange(450, 3500); self.in_mass.setSingleStep(10); self.in_mass.setDecimals(1)
         self.in_mass.valueChanged.connect(self._recompute_live_dyno)
@@ -1852,14 +1852,14 @@ class Ac2EvoStudioWindow(QMainWindow):
         self.in_sp_r = QDoubleSpinBox(); self.in_sp_r.setRange(10000, 400000); self.in_sp_r.setSingleStep(2000); self.in_sp_r.setDecimals(0)
         self.in_cam_f = QDoubleSpinBox(); self.in_cam_f.setRange(-8.0, 2.0); self.in_cam_f.setSingleStep(0.1); self.in_cam_f.setDecimals(2)
         self.in_cam_r = QDoubleSpinBox(); self.in_cam_r.setRange(-8.0, 2.0); self.in_cam_r.setSingleStep(0.1); self.in_cam_r.setDecimals(2)
-        f2.addRow("整备质量 (kg):", self.in_mass)
-        f2.addRow("最大制动力矩 (Nm):", self.in_brake_tq)
-        f2.addRow("刹车前轴分配 (%):", self.in_brake_bias)
-        f2.addRow("FFB 力度倍率:", self.in_ffb)
-        f2.addRow("前弹簧刚度 (N/m):", self.in_sp_f)
-        f2.addRow("后弹簧刚度 (N/m):", self.in_sp_r)
-        f2.addRow("前轮倾角 (°):", self.in_cam_f)
-        f2.addRow("后轮倾角 (°):", self.in_cam_r)
+        f2.addRow("Curb mass (kg):", self.in_mass)
+        f2.addRow("Brake torque (Nm):", self.in_brake_tq)
+        f2.addRow("Front brake bias (%):", self.in_brake_bias)
+        f2.addRow("FFB multiplier:", self.in_ffb)
+        f2.addRow("Front spring (N/m):", self.in_sp_f)
+        f2.addRow("Rear spring (N/m):", self.in_sp_r)
+        f2.addRow("Front camber (°):", self.in_cam_f)
+        f2.addRow("Rear camber (°):", self.in_cam_r)
         c2l.addLayout(f2)
         rig.addWidget(c2, 1)
 
@@ -1868,17 +1868,17 @@ class Ac2EvoStudioWindow(QMainWindow):
         c3l = QVBoxLayout(c3)
         c3l.setContentsMargins(12, 10, 12, 12)
         c3l.setSpacing(8)
-        c3l.addWidget(_make_label("空力、官方轮胎与声浪更换", "h3"))
-        self.sl_df, self.lbl_df = self._make_slider_row(c3l, "下压力倍率 (Downforce)", 40, 250, 100, lambda v: f"{v/100:.2f}×", step=5)
-        self.sl_dr, self.lbl_dr = self._make_slider_row(c3l, "风阻倍率 (Drag)", 50, 200, 100, lambda v: f"{v/100:.2f}×", step=5)
+        c3l.addWidget(_make_label("Aero, Official Tyres & Sound", "h3"))
+        self.sl_df, self.lbl_df = self._make_slider_row(c3l, "Downforce Multiplier", 40, 250, 100, lambda v: f"{v/100:.2f}×", step=5)
+        self.sl_dr, self.lbl_dr = self._make_slider_row(c3l, "Drag Multiplier", 50, 200, 100, lambda v: f"{v/100:.2f}×", step=5)
 
-        c3l.addWidget(_make_label("前轮官方配方（351 套官方轮胎）", "muted"))
+        c3l.addWidget(_make_label("Front tyre (351 official tyres)", "muted"))
         self.in_tyre_front = QComboBox()
         c3l.addWidget(self.in_tyre_front)
-        c3l.addWidget(_make_label("后轮官方配方", "muted"))
+        c3l.addWidget(_make_label("Rear tyre", "muted"))
         self.in_tyre_rear = QComboBox()
         c3l.addWidget(self.in_tyre_rear)
-        c3l.addWidget(_make_label("更换官方声浪包（81 套官方声浪）", "muted"))
+        c3l.addWidget(_make_label("Swap sound bank (81 official banks)", "muted"))
         self.in_audio_swap = QComboBox()
         c3l.addWidget(self.in_audio_swap)
         c3l.addStretch(1)
@@ -1921,18 +1921,18 @@ class Ac2EvoStudioWindow(QMainWindow):
 
     def _load_car_for_tuning(self, mod_id: str) -> None:
         self._tune_mod_id = mod_id
-        self._set_status(f"正在读取 {mod_id} 物理参数...")
+        self._set_status(f"Reading physics for {mod_id}...")
         w = _TaskWorker(inspect_car_workshop, mod_id, self.env)
         w.finished_ok.connect(self._apply_tune_data)
-        w.failed.connect(lambda err: self._set_status(f"读取物理失败: {err}"))
+        w.failed.connect(lambda err: self._set_status(f"Failed to read physics: {err}"))
         self._track_worker(w)
 
     def _apply_tune_data(self, data: Dict[str, Any]) -> None:
         self._tune_data = data
         p = data["physics"]
         self.lbl_tune_title.setText(f"{data['display_name']} ({data.get('brand') or data['mod_id']})")
-        aud_s = "AC1 原生声浪" if data["audio"]["is_native"] else (data["audio"]["event_int"] or "官方声浪")
-        self.lbl_tune_sub.setText(f"{p['traction_type']} · {max(1, len(p['gears']) - 2)} 速 · 当前声浪: {aud_s}")
+        aud_s = "Native AC1" if data["audio"]["is_native"] else (data["audio"]["event_int"] or "Official")
+        self.lbl_tune_sub.setText(f"{p['traction_type']} · {max(1, len(p['gears']) - 2)}-speed · Sound: {aud_s}")
 
         self.sl_pwr.setValue(100)
         self.sl_red.setValue(int(p["redline_rpm"]))
@@ -1961,7 +1961,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         self.btn_tune_save.setEnabled(True)
         self.btn_tune_restore.setEnabled(bool(data["has_backup"]))
         self._recompute_live_dyno()
-        self._set_status(f"已加载 {data['display_name']} 马力机数据")
+        self._set_status(f"Loaded dyno data for {data['display_name']}")
 
     def _recompute_live_dyno(self) -> None:
         if not self._tune_data:
@@ -2016,21 +2016,21 @@ class Ac2EvoStudioWindow(QMainWindow):
             "audio_override_car_id": self.in_audio_swap.currentData() or "",
         }
         self.btn_tune_save.setEnabled(False)
-        self.btn_tune_save.setText("正在写入 .kspkg ...")
+        self.btn_tune_save.setText("Writing .kspkg ...")
         mid = self._tune_mod_id
         w = _TaskWorker(apply_car_tuning, mid, patch, env=self.env, catalog=self.catalog)
         w.finished_ok.connect(
             lambda updated: (
-                self.btn_tune_save.setText("写入 .kspkg 保存调校"),
+                self.btn_tune_save.setText("Save Tuning to .kspkg"),
                 self._apply_tune_data(updated),
-                self._set_status(f"调校已写入 {mid}.kspkg（原厂已自动备份 .bak）"),
+                self._set_status(f"Tuning saved to {mid}.kspkg (stock version backed up as .bak)"),
             )
         )
         w.failed.connect(
             lambda err: (
-                self.btn_tune_save.setText("写入 .kspkg 保存调校"),
+                self.btn_tune_save.setText("Save Tuning to .kspkg"),
                 self.btn_tune_save.setEnabled(True),
-                QMessageBox.warning(self, "写入失败", err),
+                QMessageBox.warning(self, "Write Failed", err),
             )
         )
         self._track_worker(w)
@@ -2041,7 +2041,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         if restore_mod_backup(self._tune_mod_id, self.env):
             self.showroom_cache.invalidate(self._tune_mod_id)
             self._load_car_for_tuning(self._tune_mod_id)
-            self._set_status(f"已还原 {self._tune_mod_id} 的原厂备份")
+            self._set_status(f"Restored stock backup for {self._tune_mod_id}")
 
     def _open_clone_dialog(self) -> None:
         if not self._tune_mod_id or not self._tune_data:
@@ -2056,11 +2056,11 @@ class Ac2EvoStudioWindow(QMainWindow):
         w = _TaskWorker(clone_car_variant, self._tune_mod_id, nid, nname, self.env)
         w.finished_ok.connect(
             lambda res: (
-                self._set_status(f"成功克隆变体：{res['display_name']} ({res['new_id']}.kspkg)"),
+                self._set_status(f"Variant cloned: {res['display_name']} ({res['new_id']}.kspkg)"),
                 self._reload_installed_mods(),
             )
         )
-        w.failed.connect(lambda err: QMessageBox.warning(self, "克隆失败", err))
+        w.failed.connect(lambda err: QMessageBox.warning(self, "Clone Failed", err))
         self._track_worker(w)
 
     # ======================================================================
@@ -2078,9 +2078,9 @@ class Ac2EvoStudioWindow(QMainWindow):
         clay = QVBoxLayout(col)
         clay.setContentsMargins(10, 10, 10, 10)
         clay.setSpacing(8)
-        clay.addWidget(_make_label("选择车辆", "h2"))
+        clay.addWidget(_make_label("Select Car", "h2"))
         self.liv_car_search = QLineEdit()
-        self.liv_car_search.setPlaceholderText("检索车辆...")
+        self.liv_car_search.setPlaceholderText("Search cars...")
         self.liv_car_search.textChanged.connect(self._render_liv_car_list)
         clay.addWidget(self.liv_car_search)
         self.liv_car_list = QListWidget()
@@ -2094,9 +2094,9 @@ class Ac2EvoStudioWindow(QMainWindow):
         mlay = QVBoxLayout(mcol)
         mlay.setContentsMargins(10, 10, 10, 10)
         mlay.setSpacing(8)
-        mlay.addWidget(_make_label("车身与零件材质", "h3"))
+        mlay.addWidget(_make_label("Body & Part Materials", "h3"))
         self.liv_mat_search = QLineEdit()
-        self.liv_mat_search.setPlaceholderText("筛选 skin / paint / rim...")
+        self.liv_mat_search.setPlaceholderText("Filter skin / paint / rim...")
         self.liv_mat_search.textChanged.connect(self._render_liv_mat_list)
         mlay.addWidget(self.liv_mat_search)
         self.liv_mat_list = QListWidget()
@@ -2116,21 +2116,21 @@ class Ac2EvoStudioWindow(QMainWindow):
         hdr = QHBoxLayout()
         hdr.setSpacing(8)
         tc = QVBoxLayout()
-        self.lbl_liv_title = _make_label("涂装与 PBR 材质实验室", "h2")
+        self.lbl_liv_title = _make_label("Livery & PBR Material Studio", "h2")
         self.lbl_liv_title.setMinimumWidth(0)
-        self.lbl_liv_sub = _make_label("编辑车漆金属度/粗糙度/清漆或替换 PNG/JPG/DDS 涂装贴图", "monoDim")
+        self.lbl_liv_sub = _make_label("Edit paint PBR values or replace the livery texture", "monoDim")
         self.lbl_liv_sub.setMinimumWidth(0)
         tc.addWidget(self.lbl_liv_title)
         tc.addWidget(self.lbl_liv_sub)
         hdr.addLayout(tc, 1)
 
-        self.btn_liv_3d = QPushButton("3D 展厅")
+        self.btn_liv_3d = QPushButton("3D Showroom")
         self.btn_liv_3d.setEnabled(False)
         self.btn_liv_3d.clicked.connect(lambda: self.open_in_showroom("evo", self._liv_mod_id, force=True) if self._liv_mod_id else None)
-        self.btn_liv_restore = QPushButton("还原备份")
+        self.btn_liv_restore = QPushButton("Restore Backup")
         self.btn_liv_restore.setEnabled(False)
         self.btn_liv_restore.clicked.connect(self._restore_liv_backup)
-        self.btn_liv_apply = QPushButton("保存至 .kspkg")
+        self.btn_liv_apply = QPushButton("Save to .kspkg")
         self.btn_liv_apply.setProperty("role", "primary")
         self.btn_liv_apply.setEnabled(False)
         self.btn_liv_apply.clicked.connect(self._apply_liv_material)
@@ -2151,7 +2151,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         top_sph.addWidget(self.pbr_sphere)
 
         meta_c = QVBoxLayout()
-        self.lbl_mat_name = _make_label("未选择材质", "h2")
+        self.lbl_mat_name = _make_label("No material selected", "h2")
         self.lbl_mat_type = _make_label("--", "monoDim")
         self.lbl_mat_tex = _make_label("--", "monoDim")
         meta_c.addWidget(self.lbl_mat_name)
@@ -2164,11 +2164,11 @@ class Ac2EvoStudioWindow(QMainWindow):
         self.in_mat_hex = QLineEdit("#D92626")
         self.in_mat_hex.setFixedWidth(90)
         self.in_mat_hex.textChanged.connect(self._update_pbr_sphere)
-        b_pick = QPushButton("选色器")
+        b_pick = QPushButton("Pick Color")
         b_pick.clicked.connect(self._pick_mat_color)
         crow.addWidget(self.in_mat_hex)
         crow.addWidget(b_pick)
-        for name_c, hx in (("红", "#D40000"), ("黄", "#F5B700"), ("绿", "#0A5C36"), ("蓝", "#1D6FA5"), ("银", "#BFC7D1"), ("碳", "#1D2024")):
+        for name_c, hx in (("Red", "#D40000"), ("Yellow", "#F5B700"), ("Green", "#0A5C36"), ("Blue", "#1D6FA5"), ("Silver", "#BFC7D1"), ("Carbon", "#1D2024")):
             sw = QPushButton("")
             sw.setFixedSize(22, 22)
             sw.setToolTip(f"{name_c} ({hx})")
@@ -2181,10 +2181,10 @@ class Ac2EvoStudioWindow(QMainWindow):
         pbl.addLayout(top_sph)
 
         # 4 PBR Sliders
-        self.sl_rough, _ = self._make_slider_row(pbl, "粗糙度 (Roughness)", 2, 100, 22, lambda v: f"{v/100:.2f}")
-        self.sl_metal, _ = self._make_slider_row(pbl, "金属度 (Metalness)", 0, 100, 35, lambda v: f"{v/100:.2f}")
-        self.sl_cc, _ = self._make_slider_row(pbl, "清漆层强度 (ClearCoat)", 0, 100, 80, lambda v: f"{v/100:.2f}")
-        self.sl_ccr, _ = self._make_slider_row(pbl, "清漆粗糙度 (ClearCoat Roughness)", 1, 50, 6, lambda v: f"{v/100:.2f}")
+        self.sl_rough, _ = self._make_slider_row(pbl, "Roughness", 2, 100, 22, lambda v: f"{v/100:.2f}")
+        self.sl_metal, _ = self._make_slider_row(pbl, "Metalness", 0, 100, 35, lambda v: f"{v/100:.2f}")
+        self.sl_cc, _ = self._make_slider_row(pbl, "Clearcoat Strength", 0, 100, 80, lambda v: f"{v/100:.2f}")
+        self.sl_ccr, _ = self._make_slider_row(pbl, "Clearcoat Roughness", 1, 50, 6, lambda v: f"{v/100:.2f}")
         for sl in (self.sl_rough, self.sl_metal, self.sl_cc, self.sl_ccr):
             sl.valueChanged.connect(self._update_pbr_sphere)
         elay.addWidget(pbr_card)
@@ -2194,15 +2194,15 @@ class Ac2EvoStudioWindow(QMainWindow):
         ll = QVBoxLayout(liv_card)
         ll.setContentsMargins(14, 12, 14, 14)
         ll.setSpacing(8)
-        ll.addWidget(_make_label("自定义车身涂装贴图替换 (PNG / JPG / DDS)", "h3"))
+        ll.addWidget(_make_label("Custom Livery Texture Replacement (PNG / JPG / DDS)", "h3"))
         lrow = QHBoxLayout()
-        self.lbl_liv_file = _make_label("未选择外部涂装文件（仅更新上方 PBR 车漆参数）", "muted")
-        b_lpick = QPushButton("选择涂装图片...")
+        self.lbl_liv_file = _make_label("No livery file selected (only PBR values will be saved)", "muted")
+        b_lpick = QPushButton("Choose Image...")
         b_lpick.clicked.connect(self._pick_livery_file)
         lrow.addWidget(self.lbl_liv_file, 1)
         lrow.addWidget(b_lpick)
         ll.addLayout(lrow)
-        self.chk_liv_thumb = QCheckBox("同步刷新该车辆在游戏车库中的 1:1 缩略图")
+        self.chk_liv_thumb = QCheckBox("Also refresh this car's 1:1 in-game garage thumbnail")
         ll.addWidget(self.chk_liv_thumb)
         elay.addWidget(liv_card)
 
@@ -2230,7 +2230,7 @@ class Ac2EvoStudioWindow(QMainWindow):
         self._liv_mat_path = None
         self._liv_pending_bytes = None
         self._liv_pending_name = ""
-        self.lbl_liv_file.setText("未选择外部涂装文件（仅更新上方 PBR 车漆参数）")
+        self.lbl_liv_file.setText("No livery file selected (only PBR values will be saved)")
         w = _TaskWorker(inspect_car_workshop, mod_id, self.env)
         w.finished_ok.connect(self._apply_liv_data)
         self._track_worker(w)
@@ -2238,7 +2238,7 @@ class Ac2EvoStudioWindow(QMainWindow):
     def _apply_liv_data(self, data: Dict[str, Any]) -> None:
         self._liv_data = data
         self.lbl_liv_title.setText(data["display_name"])
-        self.lbl_liv_sub.setText(f"共 {len(data['materials'])} 个 AC EVO 官方 PBR 材质")
+        self.lbl_liv_sub.setText(f"{len(data['materials'])} official AC EVO PBR materials")
         self.btn_liv_3d.setEnabled(True)
         self.btn_liv_restore.setEnabled(bool(data["has_backup"]))
         self._render_liv_mat_list()
@@ -2262,9 +2262,9 @@ class Ac2EvoStudioWindow(QMainWindow):
     def _select_liv_material(self, mat: Dict[str, Any]) -> None:
         self._liv_mat_path = mat["path"]
         self.lbl_mat_name.setText(mat["name"])
-        self.lbl_mat_type.setText(f"类型: {mat['type']}")
+        self.lbl_mat_type.setText(f"Type: {mat['type']}")
         tex = mat.get("albedo_texture") or ""
-        self.lbl_mat_tex.setText(f"基础贴图: {tex.split(chr(92))[-1] if tex else '纯色无贴图'}")
+        self.lbl_mat_tex.setText(f"Base texture: {tex.split(chr(92))[-1] if tex else 'none (solid color)'}")
         self.in_mat_hex.setText(_rgb_to_hex(mat.get("color") or [0.85, 0.85, 0.85]))
         self.sl_rough.setValue(max(2, min(100, int(round(mat["roughness"] * 100)))))
         self.sl_metal.setValue(max(0, min(100, int(round(mat["metalness"] * 100)))))
@@ -2284,24 +2284,24 @@ class Ac2EvoStudioWindow(QMainWindow):
         )
 
     def _pick_mat_color(self) -> None:
-        col = QColorDialog.getColor(QColor(self.in_mat_hex.text()), self, "选择车漆颜色")
+        col = QColorDialog.getColor(QColor(self.in_mat_hex.text()), self, "Select Paint Color")
         if col.isValid():
             self.in_mat_hex.setText(col.name().upper())
 
     def _pick_livery_file(self) -> None:
-        p, _ = QFileDialog.getOpenFileName(self, "选择自定义涂装贴图", "", "Images (*.png *.jpg *.jpeg *.dds);;All Files (*.*)")
+        p, _ = QFileDialog.getOpenFileName(self, "Select Custom Livery Texture", "", "Images (*.png *.jpg *.jpeg *.dds);;All Files (*.*)")
         if not p:
             return
         fp = Path(p)
         self._liv_pending_bytes = fp.read_bytes()
         self._liv_pending_name = fp.name
-        self.lbl_liv_file.setText(f"已选贴图：{fp.name} ({len(self._liv_pending_bytes)//1024} KB)")
+        self.lbl_liv_file.setText(f"Selected texture: {fp.name} ({len(self._liv_pending_bytes)//1024} KB)")
 
     def _apply_liv_material(self) -> None:
         if not self._liv_mod_id or not self._liv_mat_path:
             return
         self.btn_liv_apply.setEnabled(False)
-        self.btn_liv_apply.setText("正在写入 .kspkg ...")
+        self.btn_liv_apply.setText("Writing .kspkg ...")
         mid = self._liv_mod_id
         w = _TaskWorker(
             apply_material_and_livery_edit,
@@ -2319,18 +2319,18 @@ class Ac2EvoStudioWindow(QMainWindow):
         )
         w.finished_ok.connect(
             lambda updated: (
-                self.btn_liv_apply.setText("保存至 .kspkg"),
+                self.btn_liv_apply.setText("Save to .kspkg"),
                 self.showroom_cache.invalidate(mid),
                 self._thumb_pixmaps.pop(mid, None),
                 self._apply_liv_data(updated),
-                self._set_status(f"材质与涂装已写入 {mid}.kspkg — 点「3D 展厅预览」可立即查看"),
+                self._set_status(f"Material and livery saved to {mid}.kspkg — click 3D Showroom to view the result"),
             )
         )
         w.failed.connect(
             lambda err: (
-                self.btn_liv_apply.setText("保存至 .kspkg"),
+                self.btn_liv_apply.setText("Save to .kspkg"),
                 self.btn_liv_apply.setEnabled(True),
-                QMessageBox.warning(self, "写入失败", err),
+                QMessageBox.warning(self, "Write Failed", err),
             )
         )
         self._track_worker(w)
@@ -2342,7 +2342,7 @@ class Ac2EvoStudioWindow(QMainWindow):
             self.showroom_cache.invalidate(self._liv_mod_id)
             self._thumb_pixmaps.pop(self._liv_mod_id, None)
             self._load_car_for_livery(self._liv_mod_id)
-            self._set_status(f"已还原 {self._liv_mod_id} 原厂材质备份")
+            self._set_status(f"Restored stock material backup for {self._liv_mod_id}")
 
     # ======================================================================
     # Native OS Drag-and-Drop (Files & Folders Directly Without Copying!)
@@ -2368,17 +2368,17 @@ class Ac2EvoStudioWindow(QMainWindow):
             if installed:
                 self._reload_installed_mods()
                 self.switch_station("library")
-                self._set_status(f"已直接安装到 mods 目录: {', '.join(installed)}")
+                self._set_status(f"Installed to the mods folder: {', '.join(installed)}")
             return
         if p.is_dir():
             if (p / "models.ini").is_file() or (p / "ui" / "ui_track.json").is_file():
                 self._add_external_track(p)
                 self.switch_station("tracks")
-                self._set_status(f"已识别 AC1 赛道目录：{p.name}")
+                self._set_status(f"AC1 track folder detected: {p.name}")
             else:
                 self._add_external_car(p)
                 self.switch_station("cars")
-                self._set_status(f"已识别 AC1 车辆目录：{p.name}")
+                self._set_status(f"AC1 car folder detected: {p.name}")
             return
         if p.is_file() and suf == ".zip":
             try:
@@ -2388,17 +2388,17 @@ class Ac2EvoStudioWindow(QMainWindow):
                     installed = install_ready_kspkg_drop([p], self.env)
                     self._reload_installed_mods()
                     self.switch_station("library")
-                    self._set_status(f"已解压并安装 .kspkg: {', '.join(installed)}")
+                    self._set_status(f"Extracted and installed .kspkg: {', '.join(installed)}")
                 elif any("ui_track.json" in n or n.endswith("models.ini") for n in names):
                     self._add_external_track(p)
                     self.switch_station("tracks")
-                    self._set_status(f"已识别 AC1 赛道压缩包：{p.name}")
+                    self._set_status(f"AC1 track archive detected: {p.name}")
                 else:
                     self._add_external_car(p)
                     self.switch_station("cars")
-                    self._set_status(f"已识别 AC1 车辆压缩包：{p.name}")
+                    self._set_status(f"AC1 car archive detected: {p.name}")
             except Exception as exc:
-                self._set_status(f"拖入文件解析失败: {exc}")
+                self._set_status(f"Failed to read dropped file: {exc}")
 
     # ======================================================================
     # Topbar OS Launch Actions
@@ -2411,16 +2411,16 @@ class Ac2EvoStudioWindow(QMainWindow):
     def _open_sdk(self) -> None:
         try:
             launch_sdk_editor(self.env)
-            self._set_status("正在启动官方 AssettoCorsaEVOEditor.exe ...")
+            self._set_status("Launching official AssettoCorsaEVOEditor.exe ...")
         except Exception as exc:
-            QMessageBox.warning(self, "无法启动 SDK", str(exc))
+            QMessageBox.warning(self, "Cannot Launch SDK", str(exc))
 
     def _launch_evo(self) -> None:
         if self.env.evo_game_exe and self.env.evo_game_exe.is_file():
             subprocess.Popen([str(self.env.evo_game_exe)], cwd=str(self.env.evo_dir))
-            self._set_status("正在启动 Assetto Corsa EVO ...")
+            self._set_status("Launching Assetto Corsa EVO ...")
         else:
-            QMessageBox.warning(self, "未找到游戏", "未检测到本机 AssettoCorsaEVO.exe 安装路径。")
+            QMessageBox.warning(self, "Game Not Found", "No AssettoCorsaEVO.exe installation was found on this PC.")
 
 
 def launch_qt_studio(initial_sources: Optional[List[Path]] = None) -> int:

@@ -33,7 +33,7 @@ ACCENT_AMBER = "#F59E0B"
 class Ac2EvoApp:
     def __init__(self, root: tk.Tk, initial_sources: Optional[List[Path]] = None) -> None:
         self.root = root
-        self.root.title("ac2evo v0.11.0 — Assetto Corsa → Assetto Corsa EVO 一键 Mod 转换器（官方管线）")
+        self.root.title("ac2evo v0.11.0 — Assetto Corsa → Assetto Corsa EVO One-Click Mod Converter (Official Pipeline)")
         self.root.geometry("1080x720")
         self.root.minsize(920, 620)
         self.root.configure(bg=BG_ROOT)
@@ -137,15 +137,15 @@ class Ac2EvoApp:
 
         left_hdr = tk.Frame(hdr, bg=BG_ROOT)
         left_hdr.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        ttk.Label(left_hdr, text="ac2evo  |  Assetto Corsa → Assetto Corsa EVO 一键转换器", style="Title.TLabel").pack(anchor=tk.W)
-        self.env_status_var = tk.StringVar(value="正在检测 Steam AC1 / AC EVO / 官方 SDK 环境...")
+        ttk.Label(left_hdr, text="ac2evo  |  Assetto Corsa → Assetto Corsa EVO One-Click Converter", style="Title.TLabel").pack(anchor=tk.W)
+        self.env_status_var = tk.StringVar(value="Detecting Steam AC1 / AC EVO / official SDK...")
         ttk.Label(left_hdr, textvariable=self.env_status_var, style="Sub.TLabel").pack(anchor=tk.W, pady=(2, 0))
 
         right_hdr = tk.Frame(hdr, bg=BG_ROOT)
         right_hdr.pack(side=tk.RIGHT)
-        self._make_btn(right_hdr, "打开 mods 目录", self._open_mods_dir).pack(side=tk.LEFT, padx=4)
-        self._make_btn(right_hdr, "已安装 Mod", self._open_installed_mods_dialog).pack(side=tk.LEFT, padx=4)
-        self._make_btn(right_hdr, "启动官方 SDK", self._launch_sdk).pack(side=tk.LEFT, padx=4)
+        self._make_btn(right_hdr, "Open Mods Folder", self._open_mods_dir).pack(side=tk.LEFT, padx=4)
+        self._make_btn(right_hdr, "Installed Mods", self._open_installed_mods_dialog).pack(side=tk.LEFT, padx=4)
+        self._make_btn(right_hdr, "Launch Official SDK", self._launch_sdk).pack(side=tk.LEFT, padx=4)
 
         # Main 2-column split
         body = tk.Frame(self.root, bg=BG_ROOT, padx=18, pady=4)
@@ -157,16 +157,16 @@ class Ac2EvoApp:
         left.configure(width=350)
         left.pack_propagate(False)
 
-        ttk.Label(left, text="1. 选择要转换的 AC1 车辆（支持 Ctrl/Shift 多选）", style="Section.TLabel").pack(anchor=tk.W, pady=(0, 8))
+        ttk.Label(left, text="1. Select AC1 cars (Ctrl/Shift multi-select)", style="Section.TLabel").pack(anchor=tk.W, pady=(0, 8))
 
         pick_row = tk.Frame(left, bg=BG_CARD)
         pick_row.pack(fill=tk.X, pady=(0, 8))
-        self._make_btn(pick_row, "选车辆文件夹...", self._browse_folder).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
-        self._make_btn(pick_row, "选 .zip 压缩包...", self._browse_zip).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
+        self._make_btn(pick_row, "Car folder...", self._browse_folder).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        self._make_btn(pick_row, ".zip archive...", self._browse_zip).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
 
         search_row = tk.Frame(left, bg=BG_CARD)
         search_row.pack(fill=tk.X, pady=(0, 6))
-        ttk.Label(search_row, text="筛选本地 AC1 车库:", style="Muted.TLabel").pack(anchor=tk.W)
+        ttk.Label(search_row, text="Filter local AC1 cars:", style="Muted.TLabel").pack(anchor=tk.W)
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *_: self._refresh_car_list())
         search_entry = tk.Entry(
@@ -204,10 +204,10 @@ class Ac2EvoApp:
 
         list_footer = tk.Frame(left, bg=BG_CARD)
         list_footer.pack(fill=tk.X, pady=(6, 0))
-        self.list_count_var = tk.StringVar(value="共 0 辆本地 AC1 车辆")
+        self.list_count_var = tk.StringVar(value="0 AC1 cars")
         ttk.Label(list_footer, textvariable=self.list_count_var, style="Muted.TLabel").pack(side=tk.LEFT)
-        self._make_btn(list_footer, "清空", self._clear_selection).pack(side=tk.RIGHT, padx=(4, 0))
-        self._make_btn(list_footer, "全选当前", self._select_all_filtered).pack(side=tk.RIGHT)
+        self._make_btn(list_footer, "Clear", self._clear_selection).pack(side=tk.RIGHT, padx=(4, 0))
+        self._make_btn(list_footer, "Select All", self._select_all_filtered).pack(side=tk.RIGHT)
 
         # RIGHT COLUMN: Options + One-Click Convert + Live Log
         right = tk.Frame(body, bg=BG_ROOT)
@@ -217,9 +217,9 @@ class Ac2EvoApp:
         opt_card = tk.Frame(right, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1, padx=14, pady=12)
         opt_card.pack(fill=tk.X, pady=(0, 10))
 
-        ttk.Label(opt_card, text="2. 转换配置（默认全自动，直接点转换即可）", style="Section.TLabel").pack(anchor=tk.W, pady=(0, 8))
+        ttk.Label(opt_card, text="2. Conversion settings (defaults are automatic, just click Convert)", style="Section.TLabel").pack(anchor=tk.W, pady=(0, 8))
 
-        self.sel_title_var = tk.StringVar(value="尚未选择车辆（请在左侧列表点击，或选择文件夹 / .zip）")
+        self.sel_title_var = tk.StringVar(value="No car selected (pick one from the list, or choose a folder / .zip)")
         tk.Label(
             opt_card,
             textvariable=self.sel_title_var,
@@ -237,35 +237,35 @@ class Ac2EvoApp:
         grid.columnconfigure(3, weight=1)
 
         # Row 0: Skin & Audio
-        ttk.Label(grid, text="涂装 (Skin):", style="Card.TLabel").grid(row=0, column=0, sticky=tk.W, pady=4, padx=(0, 8))
-        self.skin_var = tk.StringVar(value="(自动默认)")
+        ttk.Label(grid, text="Skin:", style="Card.TLabel").grid(row=0, column=0, sticky=tk.W, pady=4, padx=(0, 8))
+        self.skin_var = tk.StringVar(value="(Auto default)")
         self.skin_combo = ttk.Combobox(grid, textvariable=self.skin_var, state="readonly", style="Dark.TCombobox")
         self.skin_combo.grid(row=0, column=1, sticky=tk.EW, pady=4, padx=(0, 14))
 
-        ttk.Label(grid, text="引擎声浪:", style="Card.TLabel").grid(row=0, column=2, sticky=tk.W, pady=4, padx=(0, 8))
-        self.audio_var = tk.StringVar(value="(自动移植 AC1 原生声浪 · 推荐)")
+        ttk.Label(grid, text="Engine sound:", style="Card.TLabel").grid(row=0, column=2, sticky=tk.W, pady=4, padx=(0, 8))
+        self.audio_var = tk.StringVar(value="(Native AC1 sound · recommended)")
         self.audio_combo = ttk.Combobox(grid, textvariable=self.audio_var, state="readonly", style="Dark.TCombobox")
         self.audio_combo.grid(row=0, column=3, sticky=tk.EW, pady=4)
 
         # Row 1: Texture max size & Tyre mesh
-        ttk.Label(grid, text="贴图分辨率上限:", style="Card.TLabel").grid(row=1, column=0, sticky=tk.W, pady=4, padx=(0, 8))
-        self.tex_var = tk.StringVar(value="1024 (推荐/平衡)")
+        ttk.Label(grid, text="Max texture size:", style="Card.TLabel").grid(row=1, column=0, sticky=tk.W, pady=4, padx=(0, 8))
+        self.tex_var = tk.StringVar(value="1024 (recommended)")
         self.tex_combo = ttk.Combobox(
             grid,
             textvariable=self.tex_var,
             state="readonly",
-            values=["512 (极速/小体积)", "1024 (推荐/平衡)", "2048 (高清/大体积)"],
+            values=["512 (fastest / small)", "1024 (recommended)", "2048 (HD / large)"],
             style="Dark.TCombobox",
         )
         self.tex_combo.grid(row=1, column=1, sticky=tk.EW, pady=4, padx=(0, 14))
 
-        ttk.Label(grid, text="轮胎模型策略:", style="Card.TLabel").grid(row=1, column=2, sticky=tk.W, pady=4, padx=(0, 8))
-        self.tyre_var = tk.StringVar(value="auto (智能分离/防重影)")
+        ttk.Label(grid, text="Tyre mesh:", style="Card.TLabel").grid(row=1, column=2, sticky=tk.W, pady=4, padx=(0, 8))
+        self.tyre_var = tk.StringVar(value="auto (smart split / no ghosting)")
         self.tyre_combo = ttk.Combobox(
             grid,
             textvariable=self.tyre_var,
             state="readonly",
-            values=["auto (智能分离/防重影)", "evo (强制使用 EVO 官方轮胎)", "ac1 (保留 AC1 原轮组)"],
+            values=["auto (smart split / no ghosting)", "evo (force official EVO tyres)", "ac1 (keep original AC1 wheels)"],
             style="Dark.TCombobox",
         )
         self.tyre_combo.grid(row=1, column=3, sticky=tk.EW, pady=4)
@@ -276,20 +276,20 @@ class Ac2EvoApp:
         self.install_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             chk_row,
-            text="转换完成后自动安装到 Saved Games\\ACE\\mods（进游戏直接可开）",
+            text="Auto-install to Saved Games\\ACE\\mods when done",
             variable=self.install_var,
             style="Dark.TCheckbutton",
         ).pack(side=tk.LEFT, padx=(0, 16))
         self.workspace_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             chk_row,
-            text="同时导出官方 SDK 可编辑工程目录",
+            text="Also export editable official SDK project",
             variable=self.workspace_var,
             style="Dark.TCheckbutton",
         ).pack(side=tk.LEFT)
 
         # Primary One-Click Convert Button + Progress Bar
-        self.convert_btn = self._make_btn(opt_card, "一键转换并安装到 Assetto Corsa EVO", self._start_convert, primary=True)
+        self.convert_btn = self._make_btn(opt_card, "Convert & Install to Assetto Corsa EVO", self._start_convert, primary=True)
         self.convert_btn.pack(fill=tk.X, pady=(2, 8))
 
         prog_row = tk.Frame(opt_card, bg=BG_CARD)
@@ -303,7 +303,7 @@ class Ac2EvoApp:
         log_card = tk.Frame(right, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1, padx=14, pady=12)
         log_card.pack(fill=tk.BOTH, expand=True)
 
-        ttk.Label(log_card, text="转换日志与报告", style="Section.TLabel").pack(anchor=tk.W, pady=(0, 6))
+        ttk.Label(log_card, text="Conversion Log & Report", style="Section.TLabel").pack(anchor=tk.W, pady=(0, 6))
         log_wrap = tk.Frame(log_card, bg=BG_INPUT)
         log_wrap.pack(fill=tk.BOTH, expand=True)
         lsb = tk.Scrollbar(log_wrap)
@@ -339,9 +339,9 @@ class Ac2EvoApp:
         def worker():
             env = self.env
             parts = []
-            parts.append(f"AC1: {'OK' if env.ac1_cars_dir else '未检测到'}")
-            parts.append(f"AC EVO: {'OK' if env.evo_game_exe else '未检测到'}")
-            parts.append(f"官方 SDK: {'OK' if env.sdk_editor_exe else '未检测到'}")
+            parts.append(f"AC1: {'OK' if env.ac1_cars_dir else 'not found'}")
+            parts.append(f"AC EVO: {'OK' if env.evo_game_exe else 'not found'}")
+            parts.append(f"Official SDK: {'OK' if env.sdk_editor_exe else 'not found'}")
             parts.append(f"Mods: {env.mods_dir}")
             self.root.after(0, lambda: self.env_status_var.set("  |  ".join(parts)))
 
@@ -351,23 +351,23 @@ class Ac2EvoApp:
                 self.root.after(0, self._refresh_car_list)
 
             try:
-                self._log("正在加载 AC EVO 官方 Protobuf 协议与共享轮胎/声浪目录...", "info")
+                self._log("Loading official AC EVO Protobuf schemas and shared tyre/sound catalogs...", "info")
                 from .proto_loader import get_descriptor_pool
 
                 get_descriptor_pool(env.sdk_editor_exe or env.evo_game_exe)
                 cat = OfficialAssetCatalog(env)
                 self.catalog = cat
                 audio_opts = [
-                    "(自动移植 AC1 原生声浪 · 推荐)",
-                    "(仅匹配 81 套官方声浪)",
+                    "(Native AC1 sound · recommended)",
+                    "(Match 81 official sound banks)",
                 ] + [f"{p.label} [{p.car_id}]" for p in cat.audio_presets]
                 self.root.after(0, lambda: self.audio_combo.configure(values=audio_opts))
                 self._log(
-                    f"就绪！已载入官方协议、{len(cat.tyres)} 款官方共享轮胎、{len(cat.audio_presets)} 套官方引擎声浪。",
+                    f"Ready! Loaded official schemas, {len(cat.tyres)} official shared tyres, and {len(cat.audio_presets)} official engine sound banks.",
                     "ok",
                 )
             except Exception as e:
-                self._log(f"初始化官方目录失败: {e}", "err")
+                self._log(f"Failed to initialize official catalog: {e}", "err")
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -377,7 +377,7 @@ class Ac2EvoApp:
         self.car_listbox.delete(0, tk.END)
         for c in filtered:
             self.car_listbox.insert(tk.END, c)
-        self.list_count_var.set(f"显示 {len(filtered)} / 共 {len(self.all_ac1_cars)} 辆本地 AC1 车辆")
+        self.list_count_var.set(f"{len(filtered)} / {len(self.all_ac1_cars)} AC1 cars")
 
     def _select_source(self, path: Path) -> None:
         self.selected_source = path
@@ -395,39 +395,39 @@ class Ac2EvoApp:
                 except Exception:
                     pass
             skins_dir = path / "skins"
-            skins = ["(自动默认)"]
+            skins = ["(Auto default)"]
             if skins_dir.is_dir():
                 skins += sorted(d.name for d in skins_dir.iterdir() if d.is_dir())
             self.skin_combo.configure(values=skins)
             self.skin_var.set(skins[1] if len(skins) > 1 else skins[0])
-            self.sel_title_var.set(f"已选车辆: {name}")
+            self.sel_title_var.set(f"Selected car: {name}")
         else:
-            self.skin_combo.configure(values=["(自动默认)"])
-            self.skin_var.set("(自动默认)")
-            self.sel_title_var.set(f"已选压缩包: {path.name}")
+            self.skin_combo.configure(values=["(Auto default)"])
+            self.skin_var.set("(Auto default)")
+            self.sel_title_var.set(f"Selected archive: {path.name}")
         if not self.is_converting:
-            self.convert_btn.configure(text="一键转换并安装到 Assetto Corsa EVO")
+            self.convert_btn.configure(text="Convert & Install to Assetto Corsa EVO")
 
     def _select_sources(self, paths: List[Path]) -> None:
         if not paths:
             self.selected_sources = []
             self.selected_source = None
-            self.sel_title_var.set("尚未选择车辆（请在左侧列表点击，或选择文件夹 / .zip）")
+            self.sel_title_var.set("No car selected (pick one from the list, or choose a folder / .zip)")
             if not self.is_converting:
-                self.convert_btn.configure(text="一键转换并安装到 Assetto Corsa EVO")
+                self.convert_btn.configure(text="Convert & Install to Assetto Corsa EVO")
             return
         if len(paths) == 1:
             self._select_source(paths[0])
             return
         self.selected_sources = list(paths)
         self.selected_source = paths[0]
-        self.skin_combo.configure(values=["(自动默认)"])
-        self.skin_var.set("(自动默认)")
+        self.skin_combo.configure(values=["(Auto default)"])
+        self.skin_var.set("(Auto default)")
         preview = ", ".join(p.name for p in paths[:3])
-        more = f" 等共 {len(paths)} 辆" if len(paths) > 3 else f"（共 {len(paths)} 辆）"
-        self.sel_title_var.set(f"已批量选择: {preview}{more}")
+        more = f", ... ({len(paths)} cars total)" if len(paths) > 3 else f" ({len(paths)} cars)"
+        self.sel_title_var.set(f"Batch selection: {preview}{more}")
         if not self.is_converting:
-            self.convert_btn.configure(text=f"一键批量转换并安装 {len(paths)} 辆车到 Assetto Corsa EVO")
+            self.convert_btn.configure(text=f"Convert & Install {len(paths)} Cars to Assetto Corsa EVO")
 
     def _on_car_selected(self, _evt=None) -> None:
         sel = self.car_listbox.curselection()
@@ -449,12 +449,12 @@ class Ac2EvoApp:
 
     def _browse_folder(self) -> None:
         init_dir = str(self.env.ac1_cars_dir) if self.env.ac1_cars_dir else os.path.expanduser("~")
-        d = filedialog.askdirectory(title="选择 AC1 车辆目录（含 .kn5）", initialdir=init_dir)
+        d = filedialog.askdirectory(title="Select AC1 car folder (containing .kn5)", initialdir=init_dir)
         if d:
             self._select_source(Path(d))
 
     def _browse_zip(self) -> None:
-        f = filedialog.askopenfilename(title="选择 AC1 车辆 .zip 压缩包", filetypes=[("ZIP archives", "*.zip")])
+        f = filedialog.askopenfilename(title="Select AC1 car .zip archive", filetypes=[("ZIP archives", "*.zip")])
         if f:
             self._select_source(Path(f))
 
@@ -463,7 +463,7 @@ class Ac2EvoApp:
             return
         sources = [p for p in self.selected_sources if p.exists()]
         if not sources:
-            messagebox.showwarning("未选择车辆", "请先在左侧选择至少一辆 AC1 车辆，或浏览车辆文件夹 / .zip 压缩包。")
+            messagebox.showwarning("No Car Selected", "Select at least one AC1 car on the left, or browse for a car folder / .zip archive.")
             return
 
         skin_val = self.skin_var.get()
@@ -475,7 +475,7 @@ class Ac2EvoApp:
         if "[" in audio_val and audio_val.endswith("]"):
             audio_override = audio_val.rsplit("[", 1)[1][:-1]
             audio_mode = "official"
-        elif "官方声浪" in audio_val:
+        elif "official sound" in audio_val:
             audio_mode = "official"
 
         max_tex = int(self.tex_var.get().split()[0])
@@ -495,15 +495,15 @@ class Ac2EvoApp:
         self.is_converting = True
         self.convert_btn.configure(
             state=tk.DISABLED,
-            text=f"正在批量转换 0/{total} 辆并打包官方 .kspkg ..." if total > 1 else "正在转换并打包官方 .kspkg ...",
+            text=f"Converting 0/{total} cars and packing official .kspkg ..." if total > 1 else "Converting and packing official .kspkg ...",
         )
         self.progress["value"] = 0
         self.prog_pct_var.set("0%")
         self._log("\n" + "=" * 68, "info")
         if total > 1:
-            self._log(f"开始一键批量转换: 共 {total} 辆 AC1 车辆 -> {self.env.mods_dir}", "info")
+            self._log(f"Starting batch conversion: {total} AC1 cars -> {self.env.mods_dir}", "info")
         else:
-            self._log(f"开始转换: {sources[0]}", "info")
+            self._log(f"Starting conversion: {sources[0]}", "info")
 
         def worker() -> None:
             ok_count = 0
@@ -518,10 +518,10 @@ class Ac2EvoApp:
                         self.root.after(
                             0,
                             lambda i=idx: self.convert_btn.configure(
-                                text=f"正在批量转换 ({i + 1}/{total}): {src.name} ..."
+                                text=f"Batch converting ({i + 1}/{total}): {src.name} ..."
                             ),
                         )
-                        self._log(f"\n[{idx + 1:2d}/{total}] 正在转换: {src.name}", "info")
+                        self._log(f"\n[{idx + 1:2d}/{total}] Converting: {src.name}", "info")
 
                     def on_progress(pct: int, msg: str, _i=idx) -> None:
                         overall = int((_i * 100 + pct) / total)
@@ -543,55 +543,55 @@ class Ac2EvoApp:
                         ok_count += 1
                         total_mb += res.kspkg_size_mb
                         if total == 1:
-                            self._log(f"\n转换成功！耗时 {res.elapsed_sec} 秒", "ok")
-                            self._log(f"  车辆名称 : {res.display_name} ({res.brand}, {res.year})", "ok")
-                            self._log(f"  已安装包 : {res.kspkg_path} ({res.kspkg_size_mb} MB, {res.total_files_packed} 项)", "ok")
-                            self._log(f"  配套清单 : {res.json_path}", "ok")
+                            self._log(f"\nConversion succeeded in {res.elapsed_sec} s", "ok")
+                            self._log(f"  Car name    : {res.display_name} ({res.brand}, {res.year})", "ok")
+                            self._log(f"  Package     : {res.kspkg_path} ({res.kspkg_size_mb} MB, {res.total_files_packed} files)", "ok")
+                            self._log(f"  Manifest    : {res.json_path}", "ok")
                             if res.workspace_path:
-                                self._log(f"  SDK 工程 : {res.workspace_path}", "info")
+                                self._log(f"  SDK project : {res.workspace_path}", "info")
                             self._log(
-                                f"  技术概览 : {res.traction_type} | {res.power_hp} HP | {res.mass_kg} kg | "
-                                f"外观 {res.exterior_tris:,} 面 | 内饰 {res.interior_tris:,} 面 | "
-                                f"{res.materials_count} 材质 | {res.textures_count} 贴图"
+                                f"  Specs       : {res.traction_type} | {res.power_hp} HP | {res.mass_kg} kg | "
+                                f"exterior {res.exterior_tris:,} tris | interior {res.interior_tris:,} tris | "
+                                f"{res.materials_count} materials | {res.textures_count} textures"
                             )
-                            self._log(f"  自动匹配 : 前胎 {res.front_tyre} / 后胎 {res.rear_tyre} | 声浪: {res.audio_bank}")
+                            self._log(f"  Auto-match  : front tyre {res.front_tyre} / rear tyre {res.rear_tyre} | sound: {res.audio_bank}")
                             if res.warnings:
-                                self._log("  注意事项:", "warn")
+                                self._log("  Notes:", "warn")
                                 for w in res.warnings:
                                     self._log(f"    - {w}", "warn")
-                            self._log("现在可以直接启动 Assetto Corsa EVO，在车库中找到并驾驶该车！", "ok")
+                            self._log("You can now launch Assetto Corsa EVO and drive this car from the garage!", "ok")
                         else:
                             self._log(
-                                f"  ✓ 完成: {res.display_name} ({res.traction_type} {int(res.power_hp)}HP / {int(res.mass_kg)}kg) "
+                                f"  ✓ Done: {res.display_name} ({res.traction_type} {int(res.power_hp)}HP / {int(res.mass_kg)}kg) "
                                 f"-> {res.kspkg_path.name} ({res.kspkg_size_mb} MB, {res.elapsed_sec}s)",
                                 "ok",
                             )
                     except EncryptedModError as e:
                         skip_enc += 1
-                        self._log(f"  ⊘ 跳过加密 Mod ({src.name}): {e}", "warn")
+                        self._log(f"  ⊘ Skipped encrypted mod ({src.name}): {e}", "warn")
                     except Exception as e:
                         fail_count += 1
-                        self._log(f"  ✗ 转换失败 ({src.name}): {type(e).__name__}: {e}", "err")
+                        self._log(f"  ✗ Conversion failed ({src.name}): {type(e).__name__}: {e}", "err")
 
                 if total > 1:
                     dt = _time.perf_counter() - t_batch
                     self.root.after(0, lambda: (self.progress.configure(value=100), self.prog_pct_var.set("100%")))
                     self._log("\n" + "=" * 68, "ok")
                     self._log(
-                        f"批量转换全部完成！成功 {ok_count}/{total} 辆"
-                        + (f" | 跳过加密 {skip_enc}" if skip_enc else "")
-                        + (f" | 失败 {fail_count}" if fail_count else "")
-                        + f" | 总体积 {total_mb / 1024:.2f} GB | 总耗时 {dt:.1f}s",
+                        f"Batch conversion finished! {ok_count}/{total} cars succeeded"
+                        + (f" | encrypted skipped: {skip_enc}" if skip_enc else "")
+                        + (f" | failed: {fail_count}" if fail_count else "")
+                        + f" | total size {total_mb / 1024:.2f} GB | total time {dt:.1f}s",
                         "ok",
                     )
-                    self._log(f"全部官方 .kspkg + .json 已自动安装至: {self.env.mods_dir}", "ok")
-                    self._log("直接启动 Assetto Corsa EVO，即可在车库中挑选并驾驶这批转换车型！", "ok")
+                    self._log(f"All official .kspkg + .json files installed to: {self.env.mods_dir}", "ok")
+                    self._log("Launch Assetto Corsa EVO to pick and drive the converted cars from the garage!", "ok")
             finally:
                 self.is_converting = False
                 btn_lbl = (
-                    f"一键批量转换并安装 {len(self.selected_sources)} 辆车到 Assetto Corsa EVO"
+                    f"Convert & Install {len(self.selected_sources)} Cars to Assetto Corsa EVO"
                     if len(self.selected_sources) > 1
-                    else "一键转换并安装到 Assetto Corsa EVO"
+                    else "Convert & Install to Assetto Corsa EVO"
                 )
                 self.root.after(0, lambda: self.convert_btn.configure(state=tk.NORMAL, text=btn_lbl))
 
@@ -603,18 +603,18 @@ class Ac2EvoApp:
 
     def _launch_sdk(self) -> None:
         if launch_sdk_editor(self.env):
-            self._log(f"已启动官方 SDK: {self.env.sdk_editor_exe}", "info")
+            self._log(f"Launched official SDK: {self.env.sdk_editor_exe}", "info")
         else:
-            messagebox.showerror("未找到官方 SDK", "未检测到 Steam 里的 Assetto Corsa EVO SDK。")
+            messagebox.showerror("Official SDK Not Found", "The Assetto Corsa EVO SDK was not found in Steam.")
 
     def _open_installed_mods_dialog(self) -> None:
         win = tk.Toplevel(self.root)
-        win.title("已安装的 AC EVO Mods (Saved Games\\ACE\\mods)")
+        win.title("Installed AC EVO Mods (Saved Games\\ACE\\mods)")
         win.geometry("740x520")
         win.configure(bg=BG_ROOT)
 
         self.env.mods_dir.mkdir(parents=True, exist_ok=True)
-        hdr_var = tk.StringVar(value=f"目录: {self.env.mods_dir}")
+        hdr_var = tk.StringVar(value=f"Folder: {self.env.mods_dir}")
         ttk.Label(win, textvariable=hdr_var, style="Sub.TLabel").pack(anchor=tk.W, padx=14, pady=(10, 6))
 
         lb = tk.Listbox(win, bg=BG_INPUT, fg=TEXT_MAIN, selectbackground=ACCENT_RED, font=("Consolas", 10), relief=tk.FLAT)
@@ -627,9 +627,9 @@ class Ac2EvoApp:
             for idx, p in enumerate(pkgs, 1):
                 mb = p.stat().st_size / (1024 * 1024)
                 tot_mb += mb
-                has_json = "✓ .json" if (p.with_suffix(".json")).is_file() else "✗ 缺.json"
+                has_json = "✓ .json" if (p.with_suffix(".json")).is_file() else "✗ no .json"
                 lb.insert(tk.END, f"{idx:02d}. {p.stem:<38s} {mb:6.1f} MB   [{has_json}]")
-            hdr_var.set(f"已安装 {len(pkgs)} 辆 Mod（共 {tot_mb / 1024:.2f} GB）  |  目录: {self.env.mods_dir}")
+            hdr_var.set(f"{len(pkgs)} mods installed ({tot_mb / 1024:.2f} GB total)  |  Folder: {self.env.mods_dir}")
 
         def delete_selected():
             sel = lb.curselection()
@@ -637,7 +637,7 @@ class Ac2EvoApp:
                 return
             parts = lb.get(sel[0]).split()
             cid = parts[1] if len(parts) > 1 and parts[0].endswith(".") else parts[0]
-            if not messagebox.askyesno("确认删除", f"确定从 AC EVO mods 目录删除 {cid}.kspkg（及配套 .json）吗？", parent=win):
+            if not messagebox.askyesno("Confirm Delete", f"Delete {cid}.kspkg (and its .json) from the AC EVO mods folder?", parent=win):
                 return
             (self.env.mods_dir / f"{cid}.kspkg").unlink(missing_ok=True)
             (self.env.mods_dir / f"{cid}.json").unlink(missing_ok=True)
@@ -645,9 +645,9 @@ class Ac2EvoApp:
 
         btn_row = tk.Frame(win, bg=BG_ROOT, padx=14, pady=10)
         btn_row.pack(fill=tk.X)
-        self._make_btn(btn_row, "删除选中 Mod", delete_selected).pack(side=tk.LEFT)
-        self._make_btn(btn_row, "刷新", reload_list).pack(side=tk.LEFT, padx=8)
-        self._make_btn(btn_row, "关闭", win.destroy).pack(side=tk.RIGHT)
+        self._make_btn(btn_row, "Delete Selected Mod", delete_selected).pack(side=tk.LEFT)
+        self._make_btn(btn_row, "Refresh", reload_list).pack(side=tk.LEFT, padx=8)
+        self._make_btn(btn_row, "Close", win.destroy).pack(side=tk.RIGHT)
         reload_list()
 
 

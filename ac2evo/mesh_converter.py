@@ -544,7 +544,7 @@ def _make_wheel_align_inv(wheel_mat: np.ndarray) -> np.ndarray:
     2) Removes any baked-in AC1 KN5 camber/toe tilt on the wheel node's X spin axis
        using a minimal-angle SO(3) rotation onto world +X (1, 0, 0).
 
-    Fixes eccentric wheel wobble ("轮胎旋转轴对不齐") on cars whose KN5 WHEEL_* nodes
+    Fixes eccentric wheel wobble (misaligned wheel rotation axis) on cars whose KN5 WHEEL_* nodes
     carry static camber/toe rotations (e.g. F1 RB20 3.8 deg, WRC Fiesta 2.6 deg, Pagani 1.0 deg)
     without mirroring left/right or altering spin roll.
     """
@@ -1006,7 +1006,7 @@ def _build_blur_rim_mesh(
 
     CRITICAL: Static rim materials converted from AC1 use UberVehicleMaterial (non-velocity-fading),
     so copying static rim/tyre triangles into EXT_RIM_BLUR_STATIC caused BOTH rim_fl and rim_fl_blur
-    to draw 100% opaque simultaneously (double-wheel ghosting / "重影" & chrome-shaded tyre overlay).
+    to draw 100% opaque simultaneously (double-wheel ghosting & chrome-shaded tyre overlay).
     Emitting zero-area degenerate triangles satisfies AC EVO 0.10.0 CarRenderer's non-NULL batch cache
     requirement while letting rim_lf..rr.mesh spin cleanly at all speeds with zero ghosting!
     """

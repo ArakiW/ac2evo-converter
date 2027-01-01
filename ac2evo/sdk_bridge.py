@@ -13,13 +13,49 @@ from typing import Dict, List, Optional, Tuple
 from .kspkg import KsPkgReader
 
 
+ACE_STEAM_APP_ID = 3058630
+
+
+def resolve_saved_games_dir() -> Path:
+    """Resolve Windows FOLDERID_SavedGames accurately (handles relocated / OneDrive Saved Games)."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", wintypes.DWORD),
+                    ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD),
+                    ("Data4", ctypes.c_ubyte * 8),
+                ]
+
+            # FOLDERID_SavedGames = {4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}
+            guid = _GUID(
+                0x4C5C32FF,
+                0xBB9D,
+                0x43B0,
+                (ctypes.c_ubyte * 8)(0xB5, 0xB4, 0x2D, 0x72, 0xE5, 0x4E, 0xAA, 0xA4),
+            )
+            p_path = ctypes.c_wchar_p()
+            hr = ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(p_path))
+            if hr == 0 and p_path.value:
+                res = Path(p_path.value)
+                ctypes.windll.ole32.CoTaskMemFree(p_path)
+                return res
+        except Exception:
+            pass
+    return Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Saved Games"
+
+
 @dataclass
 class AceEnvironment:
     steam_libraries: List[Path] = field(default_factory=list)
     ac1_dir: Optional[Path] = None
     evo_dir: Optional[Path] = None
     sdk_dir: Optional[Path] = None
-    mods_dir: Path = field(default_factory=lambda: Path(os.environ.get("USERPROFILE", "~")) / "Saved Games" / "ACE" / "mods")
+    mods_dir: Path = field(default_factory=lambda: resolve_saved_games_dir() / "ACE" / "mods")
 
     @property
     def ac1_cars_dir(self) -> Optional[Path]:
@@ -613,6 +649,21 @@ class OfficialAssetCatalog:
             return s
 
         return min(pool, key=score)
+
+
+def launch_ace_game(env: AceEnvironment) -> Tuple[bool, str]:
+    """Launch Assetto Corsa EVO via Steam protocol (prevents 'User has not permission to run this product')."""
+    if os.name == "nt":
+        try:
+            os.startfile(f"steam://rungameid/{ACE_STEAM_APP_ID}")
+            return True, "steam"
+        except OSError:
+            pass
+    exe = env.evo_game_exe
+    if exe is not None and exe.is_file():
+        subprocess.Popen([str(exe)], cwd=str(exe.parent))
+        return True, "direct"
+    return False, "not_found"
 
 
 def launch_sdk_editor(env: AceEnvironment) -> bool:

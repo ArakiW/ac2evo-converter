@@ -1670,6 +1670,15 @@ def convert_meshes(
     blur_node_names: Optional[Set[str]] = None,
     popup_rig: Optional[PopupLightsRig] = None,
     susp_ini: Optional[Dict[str, Dict[str, str]]] = None,
+    synthetic_display_quad: Optional[
+        Tuple[
+            Tuple[float, float, float],
+            Tuple[float, float, float],
+            Tuple[float, float, float],
+            Tuple[float, float],
+            str,
+        ]
+    ] = None,
 ) -> ConvertedMeshes:
     """Convert AC1 KN5 LODs + collider into official AC EVO .mesh protobufs."""
     out = ConvertedMeshes()
@@ -2132,6 +2141,40 @@ def convert_meshes(
                 if bone.startswith("DISC_") and eb_name != "EXT_DISC" and mat_cat == "disc":
                     eb_name = "EXT_DISC"
                 ext_acc.add(eb_name, em_path, pos, nrm, uv, tan4, idx, bone_name=bone)
+
+        # Emit synthetic planar Coherent UI display quad at DISPLAY_DATA when no separable screen mesh existed
+        if (
+            lod_idx == 0
+            and not out.has_display_mesh
+            and synthetic_display_quad is not None
+            and mat_set.primary_display_mat_path
+        ):
+            q_ctr, q_right, q_up, (q_w, q_h), q_bone = synthetic_display_quad
+            c_v = np.array(q_ctr, dtype=np.float32)
+            r_v = np.array(q_right, dtype=np.float32) * (0.5 * float(q_w))
+            u_v = np.array(q_up, dtype=np.float32) * (0.5 * float(q_h))
+            # Normal pointing toward driver (-Z): right x up (ensure n.z <= 0)
+            n_v = np.cross(r_v, u_v)
+            nl = float(np.linalg.norm(n_v))
+            n_v = (n_v / nl) if nl > 1e-6 else np.array([0.0, 0.15, -0.988], dtype=np.float32)
+            if n_v[2] > 0.0:
+                n_v = -n_v
+            # Vertices: TL(0,0), TR(1,0), BR(1,1), BL(0,1)
+            q_pos = np.stack([c_v - r_v + u_v, c_v + r_v + u_v, c_v + r_v - u_v, c_v - r_v - u_v], axis=0).astype(np.float32)
+            q_nrm = np.tile(n_v, (4, 1)).astype(np.float32)
+            q_uv = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float32)
+            ru = np.array(q_right, dtype=np.float32)
+            q_tan = np.tile(np.array([ru[0], ru[1], ru[2], -1.0], dtype=np.float32), (4, 1))
+            # Verify triangle winding matches driver-facing normal (CW/CCW check matching AC EVO CULL_FRONT)
+            e01 = q_pos[1] - q_pos[0]
+            e02 = q_pos[2] - q_pos[0]
+            tri_n = np.cross(e01, e02)
+            if float(np.dot(tri_n, n_v)) < 0.0:
+                q_idx = np.array([0, 2, 1, 0, 3, 2], dtype=np.uint32)
+            else:
+                q_idx = np.array([0, 1, 2, 0, 2, 3], dtype=np.uint32)
+            int_acc.add("INT_DISPLAY", mat_set.primary_display_mat_path, q_pos, q_nrm, q_uv, q_tan, q_idx, bone_name=q_bone)
+            out.has_display_mesh = True
 
         if not ext_acc.is_empty:
             _ensure_exterior_disc_batch(

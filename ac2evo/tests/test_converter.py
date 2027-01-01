@@ -1581,6 +1581,176 @@ class TestAc2EvoCore(unittest.TestCase):
                 self.assertIn(wk, alp_parts)
             self.assertGreater(sc_alp.manifest["bounds"]["wheelbase_m"], 2.7)
 
+    def test_v0160_bilingual_track_hook_displays_and_third_party_mods(self):
+        """Regression guard for v0.16.0:
+        1) Bilingual zh/en i18n switching + Windows FOLDERID_SavedGames resolution.
+        2) Bit-for-bit SHA-256 reversible 3-entry Track Registry Hook on a synthetic .kspkg.
+        3) AC EVO 0.10.2+ 5-row Content_TestStage_LiveContent track registry & non-live-dir safety.
+        4) Auto-synthesis of missing <car_id>.json when dropping a ready .kspkg mod.
+        5) Stock Kunos AC1 dashboard LCD discovery + synthetic planar Coherent UI quad fallback.
+        """
+        import dataclasses
+        import hashlib
+        from ac2evo import i18n
+        from ac2evo.ac1_reader import load_ac1_car
+        from ac2evo.instruments_converter import discover_display_meshes
+        from ac2evo.sdk_bridge import resolve_saved_games_dir
+        from ac2evo.track_converter import (
+            TrackConvertOptions,
+            convert_ac1_track_to_evo,
+            disable_track_registry_hook,
+            enable_track_registry_hook,
+            is_track_registry_hook_active,
+        )
+        from ac2evo.workshop import install_ready_kspkg_drop
+
+        # 1. Bilingual i18n switching + Saved Games known folder
+        orig_lang = i18n.get_lang()
+        try:
+            self.assertIn(i18n.detect_system_lang(), ("zh", "en"))
+            i18n.set_lang("en", persist=False)
+            self.assertEqual(i18n.get_lang(), "en")
+            self.assertEqual(i18n.tr("中文", "English"), "English")
+            i18n.set_lang("zh", persist=False)
+            self.assertEqual(i18n.get_lang(), "zh")
+            self.assertEqual(i18n.tr("中文", "English"), "中文")
+        finally:
+            i18n.set_lang(orig_lang, persist=False)
+        sg = resolve_saved_games_dir()
+        self.assertTrue(sg.is_absolute())
+
+        # 2. Bit-for-bit SHA-256 reversible Track Registry Hook on synthetic .kspkg
+        with tempfile.TemporaryDirectory() as td:
+            syn_pkg = Path(td) / "synthetic_content.kspkg"
+            w = KsPkgWriter()
+            w.add_bytes(r"system\tracks.table", b"TRACKS_TABLE_V0160")
+            w.add_bytes(r"system\track_containers.table", b"CONTAINERS_TABLE_V0160")
+            w.add_bytes(r"system\track_layouts.table", b"LAYOUTS_TABLE_V0160")
+            w.add_bytes(r"content\tracks\monza\keep_untouched.bin", b"\x55" * 4096)
+            w.write(syn_pkg)
+
+            sha_before = hashlib.sha256(syn_pkg.read_bytes()).hexdigest()
+            self.assertFalse(is_track_registry_hook_active(content_pkg=syn_pkg))
+
+            ok_en, msg_en = enable_track_registry_hook(content_pkg=syn_pkg)
+            self.assertTrue(ok_en, msg_en)
+            self.assertTrue(is_track_registry_hook_active(content_pkg=syn_pkg))
+            kr_hooked = KsPkgReader(syn_pkg)
+            self.assertFalse(kr_hooked.has(r"system\tracks.table"))
+            self.assertTrue(kr_hooked.has(r"system\tracks.table.ac2evo_orig"))
+            self.assertEqual(kr_hooked.read_bytes(r"system\tracks.table.ac2evo_orig"), b"TRACKS_TABLE_V0160")
+            self.assertEqual(kr_hooked.read_bytes(r"content\tracks\monza\keep_untouched.bin"), b"\x55" * 4096)
+
+            ok_dis, msg_dis = disable_track_registry_hook(content_pkg=syn_pkg)
+            self.assertTrue(ok_dis, msg_dis)
+            self.assertFalse(is_track_registry_hook_active(content_pkg=syn_pkg))
+            sha_after = hashlib.sha256(syn_pkg.read_bytes()).hexdigest()
+            self.assertEqual(sha_after, sha_before, "Restored .kspkg MUST be bit-for-bit SHA-256 identical!")
+
+        env = detect_environment()
+        if not (env.sdk_editor_exe or env.evo_game_exe):
+            return
+
+        # 3. Auto-synthesize missing <car_id>.json on ready .kspkg drop
+        ModdedCar = get_message_class("ModdedCarContentData", env.sdk_editor_exe or env.evo_game_exe)
+        with tempfile.TemporaryDirectory() as td:
+            src_pkg = Path(td) / "drop_src" / "demo_drop_car.kspkg"
+            src_pkg.parent.mkdir(parents=True, exist_ok=True)
+            mc = ModdedCar()
+            if "display_name" in mc.DESCRIPTOR.fields_by_name:
+                mc.display_name = "Demo Drop Car"
+            w = KsPkgWriter()
+            w.add_bytes(r"content\cars\demo_drop_car\demo_drop_car.moddedcarcontent", mc.SerializeToString())
+            w.write(src_pkg)
+
+            mods_tmp = Path(td) / "mods_out"
+            mods_tmp.mkdir(parents=True, exist_ok=True)
+            drop_env = dataclasses.replace(env, mods_dir=mods_tmp)
+            drop_res = install_ready_kspkg_drop([src_pkg], env=drop_env)
+            self.assertIn("demo_drop_car.kspkg", drop_res.get("installed", []))
+            syn_json = mods_tmp / "demo_drop_car.json"
+            self.assertTrue(syn_json.is_file(), "Dropping standalone car .kspkg must synthesize companion .json!")
+            jdata = json.loads(syn_json.read_text(encoding="utf-8"))
+            self.assertEqual(len(jdata.get("cars", [])), 1)
+            self.assertTrue(jdata["cars"][0]["name"].startswith("demo_drop_car"))
+
+        # 4. AC EVO 0.10.2+ 5-row LiveContent track registry + temp-dir must NOT hook real content.kspkg
+        if env.ac1_dir and env.evo_content_kspkg and (env.ac1_dir / "content" / "tracks" / "magione").is_dir():
+            was_hooked = is_track_registry_hook_active(env)
+            TableData = get_message_class("TableData")
+            with tempfile.TemporaryDirectory() as td:
+                tres = convert_ac1_track_to_evo(
+                    env.ac1_dir / "content" / "tracks" / "magione",
+                    options=TrackConvertOptions(output_dir=Path(td), max_texture_size=256, update_track_registry=True),
+                    env=env,
+                )
+                self.assertEqual(
+                    is_track_registry_hook_active(env),
+                    was_hooked,
+                    "Exporting track to temp output_dir must NOT modify real content.kspkg!",
+                )
+                kr_reg = KsPkgReader(tres.registry_kspkg_path)
+                ct = TableData()
+                ct.ParseFromString(kr_reg.read_bytes(r"system\track_containers.table"))
+                mag_rows = [
+                    ln.track_containers_content
+                    for ln in ct.preset.lines
+                    if ln.HasField("track_containers_content")
+                    and ln.track_containers_content.track_name == tres.display_name
+                ]
+                self.assertEqual(len(mag_rows), 5, "Track registry must emit all 5 official game-mode rows")
+                self.assertTrue(all(r.test_stage == 10 for r in mag_rows), "All rows must have Content_TestStage_LiveContent (10)")
+                self.assertEqual(len({r.backend_id for r in mag_rows}), 1)
+                self.assertTrue(any(r.is_base_layout for r in mag_rows))
+                self.assertTrue(any(r.is_instant_race for r in mag_rows))
+                self.assertTrue(any(r.is_hotlap for r in mag_rows))
+
+        # 5. Stock Kunos AC1 dashboard LCD discovery + synthetic Coherent UI quad fallback
+        if env.ac1_cars_dir:
+            expected_meshes = {
+                "ferrari_458": "GEO_DISPLAY_FRONT",
+                "ks_lamborghini_aventador_sv": "g_LCD_Center",
+                "ks_porsche_911_gt3_rs": "GEO_Display_Tunnel",
+            }
+            for cid, want_leaf in expected_meshes.items():
+                cdir = env.ac1_cars_dir / cid
+                if not cdir.is_dir():
+                    continue
+                car = load_ac1_car(cdir, max_lods=1)
+                try:
+                    res = discover_display_meshes(car, car.kn5_lods[0][1])
+                    leaves = {p.split("/")[-1] for p in res.primary_mesh_paths}
+                    self.assertIn(want_leaf, leaves, f"{cid}: expected {want_leaf}, got {leaves}")
+                finally:
+                    car.cleanup()
+
+            lotus_dir = env.ac1_cars_dir / "lotus_exige_240"
+            if lotus_dir.is_dir():
+                car = load_ac1_car(lotus_dir, max_lods=1)
+                try:
+                    res = discover_display_meshes(car, car.kn5_lods[0][1])
+                    self.assertEqual(res.primary_mesh_paths, set(), "Lotus Exige 240 must not overwrite dashboard bezel")
+                    self.assertIsNotNone(res.synthetic_quad_center, "Lotus Exige 240 must synthesize planar LCD quad")
+                finally:
+                    car.cleanup()
+                # Verify end-to-end conversion emits INT_DISPLAY batch & Coherent UI display!
+                ActorData = get_message_class("ActorData")
+                MeshData = get_message_class("MeshData")
+                catalog = OfficialAssetCatalog(env)
+                with tempfile.TemporaryDirectory() as td:
+                    lres = convert_ac1_car_to_evo(
+                        lotus_dir,
+                        options=ConvertOptions(install_to_mods=False, output_dir=Path(td), max_texture_size=256, max_lods=1, audio_mode="official"),
+                        env=env,
+                        catalog=catalog,
+                    )
+                    r_mod = KsPkgReader(lres.kspkg_path)
+                    root = f"content\\cars\\{lres.car_id}"
+                    actor = ActorData(); actor.ParseFromString(r_mod.read_bytes(f"{root}\\{lres.car_id}.actor"))
+                    int_m = MeshData(); int_m.ParseFromString(r_mod.read_bytes(actor.car.base_meshes.interior.mesh_path))
+                    self.assertEqual(len(actor.car.displays), 1)
+                    self.assertIn("INT_DISPLAY", {b.name for b in int_m.lods[0].batches})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

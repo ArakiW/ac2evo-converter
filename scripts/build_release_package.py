@@ -8,7 +8,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-VERSION = "0.15.5"
+VERSION = "0.16.0"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ICO_PATH = REPO_ROOT / "ac2evo" / "assets" / "ac2evo.ico"
 ENTRY_SCRIPT = REPO_ROOT / "scripts" / "ac2evo_entry.py"
@@ -44,8 +44,64 @@ EXCLUDES = [
     "ac2evo.studio_server",
 ]
 
+README_EN = f"""====================================================================
+  ac2evo Studio — AC1 → Assetto Corsa EVO Converter & Workshop (v{VERSION})
+====================================================================
+
+This archive is a standalone, Python-free Windows release.
+
+[Quick Start]
+1. Extract the ENTIRE archive to any folder (keep AC2EVO_Converter.exe
+   next to its _internal folder).
+2. Double-click AC2EVO_Converter.exe to launch ac2evo Studio.
+   - The UI automatically detects your Windows language (English / 中文)
+     and includes a 1-click "EN / 中文" switcher in the top bar.
+   - Drag and drop AC1 car/track folders, .zip archives, or ready
+     .kspkg / .json files directly onto the window or EXE icon.
+3. Select cars or tracks in your scanned local AC1 library and click
+   "Convert & Install to Assetto Corsa EVO".
+4. Packages are automatically installed to your Windows Saved Games folder:
+   <Saved Games>\\ACE\\mods\\
+5. Click "Launch AC EVO" (launches through Steam so you won't hit Steam
+   permission errors) and drive!
+
+[Prerequisites]
+- Steam installation of Assetto Corsa EVO (0.10.0–0.10.2+).
+- Recommended: Free "Assetto Corsa EVO SDK" in Steam (Library -> Tools)
+  for full official Protobuf schema coverage and optional SDK workspace export.
+- Optional: Assetto Corsa (AC1) for auto-scanning local cars & tracks.
+- Note: Not perfect — for reference and easier porting. CSP-encrypted KN5
+  mods are automatically detected and skipped (no DRM bypass).
+
+[What's New in v{VERSION}]
+- Full Bilingual UI (English / 中文): Auto-detects Windows OS language on
+  first launch with live 1-click "EN / 中文" switching (incorporating
+  community English UI translations & Qt layout polish from PR #1).
+- Mod Tracks Now Visible in AC EVO 0.10.2+: Fixed TrackContainersContentData
+  (Content_TestStage_LiveContent = 10 + all 5 game mode rows), official UI
+  trackmap slugs, and an atomic, bit-for-bit reversible 3-entry Track Registry
+  Hook in Station 2 (with 1-click "Restore Vanilla content.kspkg").
+- Steam Launch Fix: Launching AC EVO from the app now uses
+  steam://rungameid/3058630, preventing "User has not permission to run this product".
+- Better 3rd-Party Mod Support: Resolves redirected Windows Saved Games
+  folders via SHGetKnownFolderPath, auto-generates missing <car>.json when
+  dropping ready .kspkg mods, tries multiple data.acd key fallbacks for
+  renamed car folders, and clearly explains CSP-encrypted mod skips.
+- Stock AC1 Dashboard Displays Fixed: 3D DISPLAY_DATA proximity matching +
+  synthetic planar Coherent UI screen quad fallback so original Kunos AC1
+  cars show live cockpit telemetry without overwriting analog dials.
+
+[CLI Usage (Optional)]
+  AC2EVO_Converter.exe doctor
+  AC2EVO_Converter.exe studio --lang en
+  AC2EVO_Converter.exe convert "E:\\...\\cars\\ferrari_f40"
+  AC2EVO_Converter.exe convert-track "E:\\...\\tracks\\magione"
+  AC2EVO_Converter.exe track-hook --enable | --restore
+  AC2EVO_Converter.exe --legacy-tk   (classic Tkinter GUI)
+"""
+
 README_CN = f"""====================================================================
-  ac2evo — Assetto Corsa 1 → Assetto Corsa EVO 一键 Mod 转换器 (v{VERSION})
+  ac2evo Studio — AC1 → Assetto Corsa EVO 转换器与工坊 (v{VERSION})
 ====================================================================
 
 本压缩包为【完整绿色免安装版】，已内置全部运行环境（无需安装 Python）。
@@ -54,33 +110,33 @@ README_CN = f"""================================================================
 1. 将整个压缩包解压到任意文件夹（注意：不要只拖出单个 exe，请保持
    AC2EVO_Converter.exe 与同级 _internal 文件夹在一起）。
 2. 直接双击 AC2EVO_Converter.exe 启动图形界面（无黑框命令行窗口）。
-   - 也支持把 AC1 车辆文件夹或 .zip 压缩包直接拖到 AC2EVO_Converter.exe 图标上预选。
-3. 在界面左侧勾选要转换的 AC1 车辆（支持 Ctrl/Shift 多选或全选），点击
-   「一键转换并安装到 Assetto Corsa EVO」。
-4. 转换完成后自动生成官方标准 .kspkg 与 .json 并安装至：
-   %USERPROFILE%\\Saved Games\\ACE\\mods\\
-5. 启动 Assetto Corsa EVO 即可在选车界面看到并正常驾驶。
+   - 界面首次启动自动识别系统语言（中文 / English），顶栏支持一键实时切换「EN / 中文」。
+   - 支持将 AC1 车辆/赛道文件夹、.zip 或成品 .kspkg / .json 直接拖入窗口或图标。
+3. 在左侧勾选要转换的 AC1 车辆或赛道，点击「一键转换并安装到 Assetto Corsa EVO」。
+4. 转换完成后自动安装至 Windows「保存的游戏」目录（支持自定义重定向路径与 NTFS 联接）：
+   <Saved Games>\\ACE\\mods\\
+5. 点击界面顶栏「启动游戏」（通过 Steam 协议启动，避免权限报错）即可进游戏驾驶。
 
 【前置条件】
-- 本机已通过 Steam 安装 Assetto Corsa EVO（适配 0.10.0+），并在 Steam「库 → 工具」免费安装官方 Assetto Corsa EVO SDK。
-- 如需读取 Steam 本地 AC1 车辆库，需已安装 Assetto Corsa 1；也可直接手动选择任意
-  未加密的 AC1 车辆文件夹或 .zip 包。
-- 提示：转换结果非完美，仅供参考和方便移植，支持同步导出官方 SDK 工程以便手工精修。
-- 注意：使用 CSP 第三方加密锁定的 KN5 模组会自动识别并跳过。
+- 本机已通过 Steam 安装 Assetto Corsa EVO（适配 0.10.0–0.10.2+）。
+- 建议在 Steam「库 → 工具」免费安装官方 Assetto Corsa EVO SDK，以获得完整协议与 SDK 工程导出。
+- 如需自动扫描本地 AC1 车辆/赛道库，需已安装 Assetto Corsa 1；也可直接拖放任意未加密目录或 .zip。
+- 提示：非完美，仅供参考和方便移植；使用 CSP 第三方加密锁定的 KN5 模组会自动识别并跳过。
 
-【已支持特性（v{VERSION}）】
-- 100% 纯原生 Qt 6 + OpenGL 3.3 桌面客户端（v0.14.0 重构）：彻底零浏览器、零微软 Edge、零 WebView2、零本地 HTTP 端口依赖，双击即开原生窗口，支持直接拖放文件夹 / .kspkg / .zip
-- 硬件加速 OpenGL 3.3 Core 实时 3D PBR 展厅：4× MSAA 硬件抗锯齿，同时支持预览已安装 AC EVO .kspkg 模组与本地未转换 AC1 .kn5 原车；支持 360° 自由视角与 6 档机位、转台自转、轮毂旋转与前轮转向（-32°~+32°）、真实 VehicleLight 车灯开关、硬件线框叠加、3 套棚拍光照与材质高亮检查
-- AC1 → AC EVO 赛道转换器：支持多布局 AC1 赛道、空间网格分块、surfaces.ini 路面物理碰撞体、发车格/维修区/计时门、fast_lane.ai & pit_lane.ai 样条、SVG 赛道图及非破坏性注册表打包
-- 动力与底盘工坊：直接读取已安装车辆 .kspkg，实时双曲线马力机（马力/扭矩/原厂虚线对比），支持动力倍率、红线、涡轮增压、驱动形式、主减速比、车重、刹车、弹簧、倾角、空力、351 套官方轮胎与 81 套官方声浪更换，支持独立变体克隆与一键还原原厂备份
-- 涂装与 PBR 材质实验室：实时光学球体预览，支持调校车漆色调、粗糙度、金属度、清漆层，并可拖入 PNG/JPG/DDS 直接替换车身涂装与缩略图
-- Mod 车库管理：一键启用/停用、查看原生声浪/车灯/数显标签、恢复备份、删除、启动游戏或官方 SDK
-- 适配 AC EVO 0.10.0 官方 Protobuf 协议：轮毂旋转轴 3D 对齐与零重影、完整 VehicleLight 车灯模块、AC1 原生 FMOD 2.03 引擎声浪自动移植、机械仪表指针与座舱 Coherent UI 数显修复
+【v{VERSION} 重点更新】
+- 完整中英双语界面（中文 / English）：自动跟随 Windows 系统语言，支持顶栏一键实时切换并记忆偏好；整合社区 PR #1 英文翻译、Qt 宽屏/缩窄排版细节修复与源码 venv 启动脚本。
+- 修复 AC EVO 0.10.2+ Mod 赛道不显示问题：补齐官方 Content_TestStage_LiveContent (10) 与 5 行全模式布局结构、官方赛道图命名规范，并在赛道工位提供原子化、可逐字节 SHA-256 还原的 3 条目 Track Registry Hook（支持一键「恢复原版 content.kspkg」）。
+- 修复软件内启动游戏报 Steam 权限错误：改为调用 steam://rungameid/3058630 启动 AC EVO，彻底解决 "User has not permission to run this product"。
+- 增强第三方 Mod 兼容性：通过 Windows SHGetKnownFolderPath 正确解析迁移后的 Saved Games 路径、拖入无 .json 的成品 .kspkg 自动合成注册 JSON、改名车辆目录自动多候选解密 data.acd、批量日志明确提示 CSP 加密跳过原因。
+- 修复 AC1 原厂车座舱数显不亮问题：升级 3D DISPLAY_DATA 空间邻近匹配并过滤表盘/玻璃/多层材质，对合并网格车型自动生成贴合 DISPLAY_DATA 的合成 Coherent UI 遥测屏幕。
+- 保留全部原生特性：纯原生 Qt 6 + OpenGL 3.3 Core 4× MSAA 3D 展厅（含跳灯动画、倾斜主销与悬挂连杆求解）、动力底盘工坊、涂装 PBR 实验室、原生 FMOD 2.03 声浪移植与完整车灯模块。
 
 【命令行高级模式（可选）】
   AC2EVO_Converter.exe doctor
+  AC2EVO_Converter.exe studio --lang zh
   AC2EVO_Converter.exe convert "E:\\...\\cars\\ferrari_f40"
   AC2EVO_Converter.exe convert-track "E:\\...\\tracks\\magione"
+  AC2EVO_Converter.exe track-hook --enable | --restore
   AC2EVO_Converter.exe --legacy-tk   (切换回旧版 Tkinter 界面)
 """
 
@@ -125,7 +181,8 @@ def main() -> int:
         print("Running PyInstaller standalone build...")
         subprocess.run(cmd, cwd=str(REPO_ROOT), check=True)
 
-    # Write Chinese README into release folder
+    # Write bilingual README files into release folder
+    (OUT_APP_DIR / "README.txt").write_text(README_EN.strip() + "\n", encoding="utf-8")
     (OUT_APP_DIR / "使用说明.txt").write_text(README_CN.strip() + "\n", encoding="utf-8")
 
     # Compute unpacked stats

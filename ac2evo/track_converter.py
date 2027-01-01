@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import re
 import shutil
 import struct
@@ -25,6 +26,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 from PIL import Image, ImageDraw
 
+from . import __version__
 from .ac1_reader import (
     Ac1Kn5,
     Ac1Material,
@@ -37,7 +39,15 @@ from .ac1_reader import (
     parse_kn5_file,
     parse_vec3_str,
 )
-from .kspkg import KsPkgReader, KsPkgWriter
+from .kspkg import (
+    KSPKG_ENTRY_SIZE,
+    KSPKG_MAX_PATH_LEN,
+    KSPKG_TABLE_SIZE,
+    KSPKG_XOR_KEY,
+    KsPkgReader,
+    KsPkgWriter,
+    fnv1a64_utf16le_lower,
+)
 from .material_converter import (
     BLEND_ALPHA_BLEND,
     BLEND_ALPHA_TEST,
@@ -134,6 +144,7 @@ class TrackConvertOptions:
     export_sdk_workspace: bool = False
     workspace_dir: Optional[Path] = None
     update_track_registry: bool = True
+    enable_content_hook: bool = True
 
 
 @dataclass
@@ -158,6 +169,7 @@ class TrackConversionResult:
     textures_count: int
     spline_points: int
     elapsed_sec: float
+    hook_active: bool = False
     warnings: List[str] = field(default_factory=list)
 
 
@@ -952,49 +964,238 @@ def _build_timelines_scene(
     return sc.SerializeToString()
 
 
-def sync_track_registry_kspkg(mods_dir: Path, env: AceEnvironment) -> Optional[Path]:
-    """Build non-destructive `ac2evo_tracks_registry.kspkg` merging official content.kspkg tables + installed track mods.
+_TRACK_TABLE_PATHS = (
+    r"system\tracks.table",
+    r"system\track_containers.table",
+    r"system\track_layouts.table",
+)
+_TRACK_HOOK_SUFFIX = ".ac2evo_orig"
 
-    Reads every `*.trackmod.json` installed in `mods_dir` and appends `TrackContentData`,
-    `TrackContainersContentData`, and `TrackLayoutsContentData` rows onto copies of official
-    `system\\tracks.table`, `system\\track_containers.table`, and `system\\track_layouts.table`.
-    Never modifies Steam's original `content.kspkg`.
+
+def _slug_ui_name(text: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "_", (text or "").strip().lower()).strip("_")
+    return s or "track"
+
+
+def _is_evo_process_running() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import subprocess
+
+        cp = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq AssettoCorsaEVO.exe", "/NH"],
+            capture_output=True,
+            text=True,
+            encoding="mbcs",
+            errors="replace",
+            timeout=2,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return "AssettoCorsaEVO.exe" in (cp.stdout or "")
+    except Exception:
+        return False
+
+
+def _patch_kspkg_table_renames(pkg_path: Path, rename_map: Dict[str, str]) -> int:
+    """In-place, 100% reversible path rename inside a .kspkg 64 MiB footer table (zero payload edits).
+
+    Because active entries are kept strictly sorted by 64-bit FNV-1a hash, applying the inverse
+    rename map restores the 64 MiB table bit-for-bit (identical SHA-256) to the original package.
     """
-    content_pkg = (env.evo_dir / "content.kspkg") if env.evo_dir else None
+    norm_map = {k.replace("/", "\\").lower(): v.replace("/", "\\").lower() for k, v in rename_map.items()}
+    sz = pkg_path.stat().st_size
+    if sz < KSPKG_TABLE_SIZE:
+        raise ValueError(f"{pkg_path}: invalid .kspkg size ({sz})")
+
+    with open(pkg_path, "r+b") as f:
+        f.seek(sz - KSPKG_TABLE_SIZE)
+        raw = f.read(KSPKG_TABLE_SIZE)
+        dec = bytearray((np.frombuffer(raw, dtype=np.uint64) ^ KSPKG_XOR_KEY).view(np.uint8).tobytes())
+
+        entries: List[Tuple[int, bytearray]] = []
+        changed = 0
+        for pos in range(0, KSPKG_TABLE_SIZE, KSPKG_ENTRY_SIZE):
+            if dec[pos] == 0:
+                break
+            plen = struct.unpack_from("<H", dec, pos + 230)[0]
+            if plen == 0 or plen > KSPKG_MAX_PATH_LEN:
+                break
+            rec = bytearray(dec[pos : pos + KSPKG_ENTRY_SIZE])
+            epath = rec[:plen].decode("utf-8", errors="replace").lower()
+            h = struct.unpack_from("<Q", rec, 232)[0]
+            if epath in norm_map:
+                new_path = norm_map[epath]
+                nb = new_path.encode("utf-8")
+                if len(nb) > KSPKG_MAX_PATH_LEN:
+                    raise ValueError(f"Renamed path too long: {new_path}")
+                rec[0:228] = nb + b"\x00" * (228 - len(nb))
+                struct.pack_into("<H", rec, 230, len(nb))
+                h = fnv1a64_utf16le_lower(new_path)
+                struct.pack_into("<Q", rec, 232, h)
+                changed += 1
+            entries.append((h, rec))
+
+        if changed == 0:
+            return 0
+
+        entries.sort(key=lambda item: item[0])
+        out_table = bytearray(KSPKG_TABLE_SIZE)
+        for idx, (_h, rec) in enumerate(entries):
+            base = idx * KSPKG_ENTRY_SIZE
+            out_table[base : base + KSPKG_ENTRY_SIZE] = rec
+
+        enc = (np.frombuffer(out_table, dtype=np.uint64) ^ KSPKG_XOR_KEY).tobytes()
+        f.seek(sz - KSPKG_TABLE_SIZE)
+        f.write(enc)
+        f.flush()
+        os.fsync(f.fileno())
+        return changed
+
+
+def is_track_registry_hook_active(env: Optional[AceEnvironment] = None, content_pkg: Optional[Path] = None) -> bool:
+    """Return True when content.kspkg's 3 track tables are redirected to .ac2evo_orig so mods/ overrides win."""
+    pkg = content_pkg or ((env.evo_content_kspkg if env else detect_environment().evo_content_kspkg))
+    if not pkg or not pkg.is_file():
+        return False
+    try:
+        kr = KsPkgReader(pkg)
+        return kr.has(_TRACK_TABLE_PATHS[0] + _TRACK_HOOK_SUFFIX) and not kr.has(_TRACK_TABLE_PATHS[0])
+    except Exception:
+        return False
+
+
+def enable_track_registry_hook(
+    env: Optional[AceEnvironment] = None,
+    content_pkg: Optional[Path] = None,
+) -> Tuple[bool, str]:
+    """Redirect content.kspkg's 3 track table paths to *.ac2evo_orig so AC EVO loads ac2evo_tracks_registry.kspkg.
+
+    AC EVO 0.10.x mounts content.kspkg before Saved Games\\ACE\\mods\\*.kspkg and uses first-match
+    binary search by path hash; without redirecting those 3 table entries, content.kspkg shadows
+    every track registry overlay in mods/. Zero asset payloads are touched and restore is bit-exact.
+    """
+    pkg = content_pkg or ((env.evo_content_kspkg if env else detect_environment().evo_content_kspkg))
+    if not pkg or not pkg.is_file():
+        return False, "content.kspkg not found"
+    if content_pkg is None and _is_evo_process_running():
+        return False, "Assetto Corsa EVO is currently running; close the game before updating the track hook."
+    if is_track_registry_hook_active(content_pkg=pkg):
+        return True, "already_active"
+    try:
+        changed = _patch_kspkg_table_renames(pkg, {p: p + _TRACK_HOOK_SUFFIX for p in _TRACK_TABLE_PATHS})
+        return (changed > 0), ("enabled" if changed > 0 else "no_matching_entries")
+    except PermissionError as exc:
+        return False, f"Permission denied modifying content.kspkg: {exc}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def disable_track_registry_hook(
+    env: Optional[AceEnvironment] = None,
+    content_pkg: Optional[Path] = None,
+) -> Tuple[bool, str]:
+    """Restore content.kspkg's 3 track table entries bit-for-bit back to Steam vanilla state."""
+    pkg = content_pkg or ((env.evo_content_kspkg if env else detect_environment().evo_content_kspkg))
+    if not pkg or not pkg.is_file():
+        return False, "content.kspkg not found"
+    if content_pkg is None and _is_evo_process_running():
+        return False, "Assetto Corsa EVO is currently running; close the game before restoring content.kspkg."
+    if not is_track_registry_hook_active(content_pkg=pkg):
+        return True, "already_vanilla"
+    try:
+        changed = _patch_kspkg_table_renames(pkg, {p + _TRACK_HOOK_SUFFIX: p for p in _TRACK_TABLE_PATHS})
+        return (changed > 0), ("restored" if changed > 0 else "no_matching_entries")
+    except PermissionError as exc:
+        return False, f"Permission denied restoring content.kspkg: {exc}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _is_same_dir(a: Path, b: Optional[Path]) -> bool:
+    if b is None:
+        return False
+    try:
+        if os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b))):
+            return True
+        if a.exists() and b.exists():
+            return os.path.normcase(str(a.resolve())) == os.path.normcase(str(b.resolve()))
+    except Exception:
+        pass
+    return False
+
+
+def sync_track_registry_kspkg(
+    mods_dir: Path,
+    env: AceEnvironment,
+    auto_hook: bool = True,
+) -> Optional[Path]:
+    """Build `ac2evo_tracks_registry.kspkg` merging vanilla content.kspkg tables + installed track mods.
+
+    Reads every enabled `*.trackmod.json` in `mods_dir`, builds complete AC EVO 0.10.x table rows
+    (`test_stage = Content_TestStage_LiveContent`, Base Layout + Race + Time Attack + Hotlap + Hotstint),
+    and activates the reversible 3-entry `content.kspkg` table redirect hook when tracks are installed
+    into the live `env.mods_dir` (or automatically restores vanilla `content.kspkg` when no custom tracks remain).
+    """
+    content_pkg = env.evo_content_kspkg
     if not content_pkg or not content_pkg.is_file():
         return None
+    should_hook = bool(auto_hook and _is_same_dir(mods_dir, env.mods_dir))
     track_metas = sorted(mods_dir.glob("*.trackmod.json"))
     reg_path = mods_dir / "ac2evo_tracks_registry.kspkg"
-    if not track_metas:
+
+    # Filter to metas whose .kspkg is actually enabled on disk
+    active_metas: List[Tuple[Path, Dict]] = []
+    for mp in track_metas:
+        meta = _read_json_lenient(mp)
+        tid = str(meta.get("track_id") or "").strip()
+        if tid and (mods_dir / f"{tid}.kspkg").is_file():
+            active_metas.append((mp, meta))
+
+    if not active_metas:
         if reg_path.exists():
             reg_path.unlink(missing_ok=True)
+        # Always restore vanilla content.kspkg when 0 track mods remain in live mods_dir!
+        if should_hook and is_track_registry_hook_active(env):
+            disable_track_registry_hook(env)
         return None
 
     get_message_class("TableData", env.sdk_editor_exe or env.evo_game_exe)
     TableData = get_message_class("TableData")
     kr = KsPkgReader(content_pkg)
 
+    def _read_vanilla_table(base_path: str) -> bytes:
+        orig_p = base_path + _TRACK_HOOK_SUFFIX
+        if kr.has(orig_p):
+            return kr.read_bytes(orig_p)
+        return kr.read_bytes(base_path)
+
     tracks_td = TableData()
-    tracks_td.ParseFromString(kr.read_bytes(r"system\tracks.table"))
+    tracks_td.ParseFromString(_read_vanilla_table(r"system\tracks.table"))
     containers_td = TableData()
-    containers_td.ParseFromString(kr.read_bytes(r"system\track_containers.table"))
+    containers_td.ParseFromString(_read_vanilla_table(r"system\track_containers.table"))
     layouts_td = TableData()
-    layouts_td.ParseFromString(kr.read_bytes(r"system\track_layouts.table"))
+    layouts_td.ParseFromString(_read_vanilla_table(r"system\track_layouts.table"))
+
+    # Look up Content_TestStage_LiveContent (10) dynamically so release AC EVO never hides mod tracks!
+    TCData = get_message_class("TrackContainersContentData")
+    stage_enum = TCData.DESCRIPTOR.fields_by_name["test_stage"].enum_type
+    live_stage = next((v.number for v in stage_enum.values if v.name == "Content_TestStage_LiveContent"), 10)
 
     existing_track_names = {ln.track_content.name.lower() for ln in tracks_td.preset.lines if ln.HasField("track_content")}
     next_backend_id = 5000
 
-    for mp in track_metas:
-        meta = _read_json_lenient(mp)
+    for _mp, meta in active_metas:
         tid = str(meta.get("track_id") or "").strip()
-        if not tid or not (mods_dir / f"{tid}.kspkg").is_file():
-            continue
         tname = str(meta.get("display_name") or tid)
         lname = str(meta.get("layout_name") or "Main")
         length_m = max(500, int(meta.get("length_m") or 2500))
         max_drv = max(2, int(meta.get("grid_slots") or meta.get("pitboxes") or 16))
         nation = (str(meta.get("country") or "ITA")[:3]).upper()
         t_root = f"content\\tracks\\{tid}"
+        min_x = float(meta.get("bounds_min_x", -500.0))
+        min_z = float(meta.get("bounds_min_z", -500.0))
+        k_mult = max(100.0, float(meta.get("bounds_span", 1000.0)))
 
         if tname.lower() not in existing_track_names:
             line = tracks_td.preset.lines.add()
@@ -1007,35 +1208,59 @@ def sync_track_registry_kspkg(mods_dir: Path, env: AceEnvironment) -> Optional[P
             tc.continent = "Europe"
             tc.coordinates.latitude = 45.6
             tc.coordinates.longitude = 9.28
+            tc.timezone = 2  # TimeZone_Italy
             tc.is_release = True
+            tc.is_testing_disabled = False
             existing_track_names.add(tname.lower())
 
-        # Register Instant Race + Hotlap/Practice containers
-        for ev_suffix, flags, drv_cnt in (
-            ("Race", ("is_instant_race", "is_base_layout"), max_drv),
-            ("Hotlap", ("is_hotlap", "is_hot_stint"), 1),
-        ):
+        bid = next_backend_id
+        next_backend_id += 1
+
+        # Match official 5-row TrackContainersContentData layout (Monza / Imola / Brands Hatch):
+        # 1. Base layout ("No Game Mode") — supplies track limits & timing gates
+        base_line = containers_td.preset.lines.add()
+        bc = base_line.track_containers_content
+        bc.track_name = tname
+        bc.layout_name = lname
+        bc.event_name = "No Game Mode"
+        bc.track_length = length_m
+        bc.is_base_layout = True
+        bc.test_stage = live_stage
+        bc.ui_priority = 1
+        bc.backend_id = bid
+        bc.container_paths_to_add.extend(
+            [
+                f"{t_root}\\containers\\layout_main.scene",
+                f"{t_root}\\containers\\timelines_main.scene",
+            ]
+        )
+
+        # 2..5. Playable game mode rows (all marked Content_TestStage_LiveContent & sharing backend_id)
+        mode_defs = (
+            (f"{lname} Race", "is_instant_race", max_drv, ["spawnpoints_pitlane.scene", "spawnpoints_grid.scene"]),
+            (f"{lname} Time Attack", "is_time_attack", max_drv, ["spawnpoints_pitlane.scene"]),
+            (f"{lname} Hotlap", "is_hotlap", 1, ["spawnpoints_pitlane.scene", "spawnpoints_hotlap.scene"]),
+            (f"{lname} Hotstint", "is_hot_stint", 1, ["spawnpoints_hotlap.scene", "spawnpoints_pitlane.scene"]),
+        )
+        for ev_name, mode_flag, drv_cnt, spawn_scenes in mode_defs:
             cline = containers_td.preset.lines.add()
             cc = cline.track_containers_content
             cc.track_name = tname
             cc.layout_name = lname
-            cc.event_name = f"{lname} {ev_suffix}"
+            cc.event_name = ev_name
             cc.track_length = length_m
             cc.max_drivers = drv_cnt
-            cc.is_default = (ev_suffix == "Race")
-            cc.backend_id = next_backend_id
-            next_backend_id += 1
-            for fl in flags:
-                if hasattr(cc, fl):
-                    setattr(cc, fl, True)
-            cc.container_paths_to_add.extend(
-                [
-                    f"{t_root}\\containers\\layout_main.scene",
-                    f"{t_root}\\containers\\timelines_main.scene",
-                    f"{t_root}\\containers\\spawnpoints_pitlane.scene",
-                    f"{t_root}\\containers\\{'spawnpoints_grid.scene' if ev_suffix == 'Race' else 'spawnpoints_hotlap.scene'}",
-                ]
-            )
+            cc.is_default = True
+            cc.test_stage = live_stage
+            cc.backend_id = bid
+            if hasattr(cc, mode_flag):
+                setattr(cc, mode_flag, True)
+            cc.layout_image.margin = 10
+            cc.layout_image.min_x = min_x
+            cc.layout_image.min_y = min_z
+            cc.layout_image.k_multiplier = k_mult
+            cc.layout_image.offset_x = 0.0
+            cc.container_paths_to_add.extend(f"{t_root}\\containers\\{sc_name}" for sc_name in spawn_scenes)
 
         lline = layouts_td.preset.lines.add()
         lc = lline.track_layout_content
@@ -1047,7 +1272,14 @@ def sync_track_registry_kspkg(mods_dir: Path, env: AceEnvironment) -> Optional[P
     writer.add_bytes(r"system\tracks.table", tracks_td.SerializeToString())
     writer.add_bytes(r"system\track_containers.table", containers_td.SerializeToString())
     writer.add_bytes(r"system\track_layouts.table", layouts_td.SerializeToString())
-    writer.write(reg_path)
+    tmp_reg = reg_path.with_suffix(".kspkg.tmp")
+    writer.write(tmp_reg)
+    os.replace(tmp_reg, reg_path)
+
+    # Activate reversible 3-entry content.kspkg redirect AFTER registry .kspkg is safely written
+    # (only when installing to AC EVO's live mods directory, never for isolated/temp exports)!
+    if should_hook:
+        enable_track_registry_hook(env)
     return reg_path
 
 
@@ -1391,18 +1623,24 @@ def convert_ac1_track_to_evo(
 
         pkg_files[f"{track_root}\\{track_id}.scene"] = sc.SerializeToString()
 
-        # 6. UI Track Thumbnail & Vector/PNG Track Map
+        # 6. UI Track Thumbnail & Vector/PNG Track Map (emit both official {track_slug}-{layout_slug} & {track_id}-main)
         report(84, "Generating UI trackmap SVG/texture & showroom thumbnail...")
+        layout_label = layout.layout_id.upper() if layout.layout_id else "Main"
+        ui_slug = f"{_slug_ui_name(layout.display_name)}-{_slug_ui_name(layout_label)}"
+        ui_slugs = list(dict.fromkeys([ui_slug, f"{track_id}-main"]))
+
         svg_bytes, map_png_bytes = _build_trackmap_svg_and_png(fast_spline, layout.outline_png)
-        pkg_files[f"uiresources\\images\\trackmaps\\{track_id}-main.svg"] = svg_bytes
         tm_ct = convert_raw_texture(map_png_bytes, is_srgb=True, max_dim=512, source_name="trackmap.png")
-        pkg_files[f"uiresources\\images\\trackmaps\\{track_id}-main.texture"] = tm_ct.texture_meta_bytes
-        pkg_files[f"uiresources\\images\\trackmaps\\{track_id}-main.texturemips"] = tm_ct.texture_mips_bytes
+        for sl in ui_slugs:
+            pkg_files[f"uiresources\\images\\trackmaps\\{sl}.svg"] = svg_bytes
+            pkg_files[f"uiresources\\images\\trackmaps\\{sl}.texture"] = tm_ct.texture_meta_bytes
+            pkg_files[f"uiresources\\images\\trackmaps\\{sl}.texturemips"] = tm_ct.texture_mips_bytes
 
         if layout.preview_png and layout.preview_png.is_file():
             prev_ct = make_car_thumbnail_texture(layout.preview_png.read_bytes(), size=1024, source_name="preview.png")
-            pkg_files[f"uiresources\\images\\tracks\\{track_id}-main.texture"] = prev_ct.texture_meta_bytes
-            pkg_files[f"uiresources\\images\\tracks\\{track_id}-main.texturemips"] = prev_ct.texture_mips_bytes
+            for sl in ui_slugs:
+                pkg_files[f"uiresources\\images\\tracks\\{sl}.texture"] = prev_ct.texture_meta_bytes
+                pkg_files[f"uiresources\\images\\tracks\\{sl}.texturemips"] = prev_ct.texture_mips_bytes
 
         # Optional unpacked official SDK Editor workspace
         workspace_path: Optional[Path] = None
@@ -1428,7 +1666,16 @@ def convert_ac1_track_to_evo(
         total_entries, total_bytes = writer.write(kspkg_path)
 
         length_m = layout.length_m or (int(round(fast_spline.total_length_m)) if fast_spline else 2500)
-        layout_label = layout.layout_id.upper() if layout.layout_id else "Main"
+        if fast_spline is not None and len(fast_spline.points) >= 4:
+            xz = fast_spline.points[:, [0, 2]]
+            b_min_x = float(xz[:, 0].min())
+            b_min_z = float(xz[:, 1].min())
+            b_span = max(float(xz[:, 0].max() - b_min_x), float(xz[:, 1].max() - b_min_z), 100.0)
+        else:
+            b_min_x = float(g_min[0])
+            b_min_z = float(g_min[2])
+            b_span = max(float(g_max[0] - g_min[0]), float(g_max[2] - g_min[2]), 100.0)
+
         meta_obj = {
             "kind": "track",
             "track_id": track_id,
@@ -1443,14 +1690,24 @@ def convert_ac1_track_to_evo(
             "collider_chunks": collider_chunks,
             "total_tris": total_tris,
             "spline_points": len(fast_spline.points) if fast_spline else 0,
-            "converter_version": "0.12.0",
+            "bounds_min_x": round(b_min_x, 3),
+            "bounds_min_z": round(b_min_z, 3),
+            "bounds_span": round(b_span, 3),
+            "converter_version": __version__,
         }
         meta_json_path.write_text(json.dumps(meta_obj, indent=2, ensure_ascii=False), encoding="utf-8")
 
         registry_path: Optional[Path] = None
+        hook_active = False
         if opts.update_track_registry:
-            report(97, "Updating non-destructive AC EVO track registry overlay...")
-            registry_path = sync_track_registry_kspkg(out_dir, env)
+            report(97, "Updating AC EVO track registry & content.kspkg track-table hook...")
+            registry_path = sync_track_registry_kspkg(out_dir, env, auto_hook=opts.enable_content_hook)
+            hook_active = is_track_registry_hook_active(env)
+            if opts.enable_content_hook and _is_same_dir(out_dir, env.mods_dir) and not hook_active:
+                warnings.append(
+                    "Track registry .kspkg created, but content.kspkg track-table hook could not be enabled "
+                    "(close AC EVO and click 'Sync Track Hook' so the game displays custom tracks)."
+                )
 
         elapsed = time.perf_counter() - t0
         report(100, f"Track ready! {kspkg_path.name} ({round(total_bytes / (1024 * 1024), 2)} MB) in {elapsed:.1f}s")
@@ -1475,6 +1732,7 @@ def convert_ac1_track_to_evo(
             textures_count=tex_count,
             spline_points=len(fast_spline.points) if fast_spline else 0,
             elapsed_sec=round(elapsed, 2),
+            hook_active=hook_active,
             warnings=warnings,
         )
     finally:

@@ -383,6 +383,55 @@ def delete_installed_mod(mod_id: str, env: Optional[AceEnvironment] = None) -> D
     return {"id": mod_id, "removed": removed}
 
 
+def _synthesize_missing_car_json(kspkg_path: Path, env: AceEnvironment) -> Optional[Path]:
+    """If a dropped car .kspkg lacks its companion .json (ListCarsResponse), build it from .moddedcarcontent."""
+    json_path = kspkg_path.with_suffix(".json")
+    if json_path.is_file() or kspkg_path.stem.lower() == "ac2evo_tracks_registry":
+        return None
+    try:
+        kr = KsPkgReader(kspkg_path)
+        mc_entries = [e for e in kr._entries.values() if not e.is_dir and e.path.lower().endswith(".moddedcarcontent")]
+        if not mc_entries:
+            return None
+        fs_entries = [e for e in kr._entries.values() if not e.is_dir and e.path.lower().endswith(".carfinalstate")]
+        get_message_class("ModdedCarContentData", env.sdk_editor_exe or env.evo_game_exe)
+        MC = get_message_class("ModdedCarContentData")
+        mc = MC()
+        mc.ParseFromString(kr.read_bytes(mc_entries[0].path))
+
+        pi = 500.0
+        final_names: List[str] = []
+        FS = get_message_class("CarFinalStateData")
+        for fse in sorted(fs_entries, key=lambda e: e.path.lower()):
+            stem = Path(fse.path).stem
+            final_names.append(stem)
+            try:
+                fs = FS()
+                fs.ParseFromString(kr.read_bytes(fse.path))
+                if fs.performance_index > 0:
+                    pi = float(fs.performance_index)
+            except Exception:
+                pass
+        if not final_names:
+            final_names.append(f"{kspkg_path.stem}_preset_mech_1_preset_visual_1")
+
+        cars_payload = [
+            {
+                "name": fn,
+                "displayName": mc.display_name or kspkg_path.stem,
+                "performanceIndicator": round(pi, 3),
+                "property1": int(mc.property_1),
+                "property2": int(mc.property_2),
+                "property3": int(mc.property_3),
+            }
+            for fn in final_names
+        ]
+        json_path.write_text(json.dumps({"cars": cars_payload}, indent=2, ensure_ascii=False), encoding="utf-8")
+        return json_path
+    except Exception:
+        return None
+
+
 def install_ready_kspkg_drop(paths: List[Path], env: Optional[AceEnvironment] = None) -> Dict[str, Any]:
     """Install dropped ready-made .kspkg / .json files or .zip containing .kspkg directly into mods_dir."""
     env = env or detect_environment()
@@ -390,6 +439,8 @@ def install_ready_kspkg_drop(paths: List[Path], env: Optional[AceEnvironment] = 
     mods_dir.mkdir(parents=True, exist_ok=True)
     installed: List[str] = []
     needs_convert: List[str] = []
+    installed_pkgs: List[Path] = []
+    touched_track = False
 
     for p in paths:
         if not p.exists():
@@ -399,6 +450,10 @@ def install_ready_kspkg_drop(paths: List[Path], env: Optional[AceEnvironment] = 
             dst = mods_dir / p.name
             shutil.copy2(p, dst)
             installed.append(p.name)
+            if suf == ".kspkg":
+                installed_pkgs.append(dst)
+            if p.name.lower().endswith(".trackmod.json"):
+                touched_track = True
         elif suf == ".zip":
             with zipfile.ZipFile(p, "r") as zf:
                 names = zf.namelist()
@@ -410,20 +465,37 @@ def install_ready_kspkg_drop(paths: List[Path], env: Optional[AceEnvironment] = 
                             out_p = mods_dir / Path(n).name
                             out_p.write_bytes(zf.read(n))
                             installed.append(out_p.name)
+                            if nl.endswith(".kspkg"):
+                                installed_pkgs.append(out_p)
+                            if nl.endswith(".trackmod.json"):
+                                touched_track = True
                 else:
                     needs_convert.append(str(p))
         elif p.is_dir():
             kspkgs = list(p.glob("*.kspkg"))
             if kspkgs:
                 for kp in kspkgs:
-                    shutil.copy2(kp, mods_dir / kp.name)
+                    dst_k = mods_dir / kp.name
+                    shutil.copy2(kp, dst_k)
                     installed.append(kp.name)
-                    jp = kp.with_suffix(".json")
-                    if jp.is_file():
-                        shutil.copy2(jp, mods_dir / jp.name)
-                        installed.append(jp.name)
+                    installed_pkgs.append(dst_k)
+                    for ext in (".json", ".trackmod.json"):
+                        jp = kp.with_name(kp.stem + ext)
+                        if jp.is_file():
+                            shutil.copy2(jp, mods_dir / jp.name)
+                            installed.append(jp.name)
+                            if ext == ".trackmod.json":
+                                touched_track = True
             else:
                 needs_convert.append(str(p))
+
+    # Auto-synthesize missing <car_id>.json for dropped car .kspkg mods so AC EVO lists them!
+    for kp in installed_pkgs:
+        gen_j = _synthesize_missing_car_json(kp, env)
+        if gen_j is not None:
+            installed.append(gen_j.name)
+    if touched_track:
+        sync_track_registry_kspkg(mods_dir, env)
     return {"installed": installed, "needs_convert": needs_convert}
 
 

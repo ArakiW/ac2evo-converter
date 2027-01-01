@@ -749,13 +749,53 @@ def load_ac1_car(source_path: Path | str, skin_name: Optional[str] = None, max_l
     warnings: List[str] = []
 
     # 1. Load data/ and data.acd (unpacked data/ overrides data.acd)
+    def _is_clean_ini_bytes(raw_b: bytes) -> bool:
+        if not raw_b:
+            return False
+        sample = raw_b[:240]
+        printable = sum(32 <= b < 127 or b in (9, 10, 13) for b in sample) / max(1, len(sample))
+        return printable >= 0.80 and (b"[" in raw_b[:512] or b"=" in raw_b[:512])
+
     data_files: Dict[str, bytes] = {}
     acd_path = car_dir / "data.acd"
     if acd_path.is_file():
-        try:
-            data_files.update(read_acd_archive(acd_path, car_dir.name))
-        except Exception as e:
-            warnings.append(f"Failed to read data.acd: {e}")
+        candidate_keys: List[str] = [car_dir.name]
+        # Renamed 3rd-party folders often keep original ID in sfx/<id>.bank or <id>.kn5!
+        sfx_dir = car_dir / "sfx"
+        if sfx_dir.is_dir():
+            for bp in sorted(sfx_dir.glob("*.bank")):
+                if bp.stem.lower() != "common":
+                    candidate_keys.append(bp.stem)
+        for kp in sorted(car_dir.glob("*.kn5")):
+            if kp.name.lower() != "collider.kn5":
+                st = kp.stem
+                candidate_keys.append(st)
+                stripped = re.sub(r"(_lod_?[a-d0-9]|_hr|_lr)$", "", st, flags=re.IGNORECASE)
+                if stripped and stripped != st:
+                    candidate_keys.append(stripped)
+        stripped_dir = re.sub(r"[\s_-]+(v?\d+(?:\.\d+)*|\(\d+\)|copy|final|fix)$", "", car_dir.name, flags=re.IGNORECASE).strip(" _-")
+        if stripped_dir and stripped_dir != car_dir.name:
+            candidate_keys.append(stripped_dir)
+
+        seen_k = set()
+        decoded_acd: Dict[str, bytes] = {}
+        for ck in candidate_keys:
+            kl = ck.lower()
+            if not kl or kl in seen_k:
+                continue
+            seen_k.add(kl)
+            try:
+                cand = read_acd_archive(acd_path, ck)
+                probe = cand.get("car.ini") or cand.get("engine.ini") or next(iter(cand.values()), b"")
+                if probe and _is_clean_ini_bytes(probe):
+                    decoded_acd = cand
+                    break
+                if not decoded_acd and cand:
+                    decoded_acd = cand
+            except Exception:
+                continue
+        if decoded_acd:
+            data_files.update(decoded_acd)
 
     data_dir = car_dir / "data"
     if data_dir.is_dir():
@@ -768,9 +808,7 @@ def load_ac1_car(source_path: Path | str, skin_name: Optional[str] = None, max_l
 
     # Verify decoded car.ini looks like text (if data.acd key differed because folder was renamed!)
     if "car.ini" in data_files:
-        sample = data_files["car.ini"][:200]
-        printable = sum(32 <= b < 127 or b in (9, 10, 13) for b in sample) / max(1, len(sample))
-        if printable < 0.75:
+        if not _is_clean_ini_bytes(data_files["car.ini"]):
             warnings.append(
                 "data.acd decryption did not yield clean text (was the car folder renamed?); using safe physics defaults."
             )

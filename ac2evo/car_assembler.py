@@ -827,13 +827,14 @@ def convert_ac1_car_to_evo(
 
         report(28, f"Converting {len(lod0_kn5.materials)} materials, VehicleLights & textures to AC EVO PBR...")
         kn5_tex_bytes = {k: v.data for k, v in lod0_kn5.textures.items()}
+        has_display_candidate = bool(disp_info.primary_mesh_paths or disp_info.synthetic_quad_center)
         mat_set = convert_materials_and_textures(
             car_id=car_id,
             ac1_materials=lod0_kn5.materials,
             kn5_textures=kn5_tex_bytes,
             skin_textures=car.skin_textures,
             max_tex_dim=opts.max_texture_size,
-            emit_display_material=bool(disp_info.primary_mesh_paths),
+            emit_display_material=has_display_candidate,
             interior_light_meshes=interior_light_meshes or None,
             exterior_light_meshes=exterior_light_meshes or None,
         )
@@ -878,6 +879,22 @@ def convert_ac1_car_to_evo(
             if not (front_ok and rear_ok):
                 effective_tyre_mode = "ac1"
 
+        synth_quad = (
+            (
+                disp_info.synthetic_quad_center,
+                disp_info.synthetic_quad_right,
+                disp_info.synthetic_quad_up,
+                disp_info.synthetic_quad_size,
+                disp_info.synthetic_quad_bone,
+            )
+            if (
+                disp_info.synthetic_quad_center
+                and disp_info.synthetic_quad_right
+                and disp_info.synthetic_quad_up
+                and disp_info.synthetic_quad_size
+            )
+            else None
+        )
         meshes = convert_meshes(
             car_id=car_id,
             kn5_lods=car.kn5_lods,
@@ -890,6 +907,7 @@ def convert_ac1_car_to_evo(
             blur_node_names=blur_node_names,
             popup_rig=popup_rig,
             susp_ini=car.get_ini("suspensions.ini"),
+            synthetic_display_quad=synth_quad,
         )
         all_warnings.extend(meshes.warnings)
 

@@ -18,6 +18,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
+from .i18n import tr
+
 # ---------------------------------------------------------------------------
 # Pit-Wall Telemetry Palette (matches DESIGN.md verbatim)
 # ---------------------------------------------------------------------------
@@ -576,7 +578,11 @@ class DynoPlotWidget(QWidget):
 
         if not self._live_pts:
             p.setPen(QColor(INK_DIM))
-            p.drawText(QRectF(pad_l, pad_t, pw, ph), Qt.AlignmentFlag.AlignCenter, "选择已安装车辆后显示实时马力机曲线")
+            p.drawText(
+                QRectF(pad_l, pad_t, pw, ph),
+                Qt.AlignmentFlag.AlignCenter,
+                tr("选择已安装车辆后显示实时马力机曲线", "Select an installed car to show its live dyno curve"),
+            )
             p.end()
             return
 
@@ -648,7 +654,7 @@ class TrackMapWidget(QWidget):
         self._fast_pts: List[Tuple[float, float]] = []
         self._pit_pts: List[Tuple[float, float]] = []
         self._is_closed: bool = True
-        self._empty_text: str = "选择左侧任意 AC1 赛道实时渲染 fast_lane.ai 矢量赛道图"
+        self._empty_text: str = ""
 
     def set_spline(
         self,
@@ -660,8 +666,7 @@ class TrackMapWidget(QWidget):
         self._fast_pts = fast_pts or []
         self._pit_pts = pit_pts or []
         self._is_closed = is_closed
-        if empty_text:
-            self._empty_text = empty_text
+        self._empty_text = empty_text
         self.update()
 
     def paintEvent(self, event) -> None:
@@ -682,7 +687,11 @@ class TrackMapWidget(QWidget):
 
         if len(self._fast_pts) < 3:
             p.setPen(QColor(INK_DIM))
-            p.drawText(QRectF(16, 16, w - 32, h - 32), Qt.AlignmentFlag.AlignCenter, self._empty_text)
+            empty_msg = self._empty_text or tr(
+                "选择左侧任意 AC1 赛道实时渲染 fast_lane.ai 矢量赛道图",
+                "Select an AC1 track on the left to draw its fast_lane.ai map",
+            )
+            p.drawText(QRectF(16, 16, w - 32, h - 32), Qt.AlignmentFlag.AlignCenter, empty_msg)
             p.end()
             return
 

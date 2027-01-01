@@ -21,7 +21,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
-from .ac1_reader import Ac1CarPackage, Ac1Kn5, Ac1Mesh, parse_float_str
+from .ac1_reader import Ac1CarPackage, Ac1Kn5, Ac1Mesh, parse_float_str, parse_vec3_str
 from .proto_loader import get_message_class
 
 
@@ -63,6 +63,12 @@ class DisplayDiscoveryResult:
     primary_mesh_paths: Set[str] = field(default_factory=set)
     overlay_skip_paths: Set[str] = field(default_factory=set)
     screen_aspect: float = 2.0  # width / height of primary screen
+    # Optional synthetic planar Coherent UI screen quad at DISPLAY_DATA when no dedicated mesh exists
+    synthetic_quad_center: Optional[Tuple[float, float, float]] = None
+    synthetic_quad_right: Optional[Tuple[float, float, float]] = None
+    synthetic_quad_up: Optional[Tuple[float, float, float]] = None
+    synthetic_quad_size: Optional[Tuple[float, float]] = None  # (width_m, height_m)
+    synthetic_quad_bone: str = "COCKPIT_HR"
 
 
 def parse_ac1_inline_or_file_lut(car: Ac1CarPackage, raw_val: str) -> List[Tuple[float, float]]:
@@ -450,13 +456,68 @@ def discover_display_meshes(
     if not di:
         return res
 
-    # Gather PARENT node names referenced by digital_instruments.ini
+    # Gather PARENT node names & item priority weights from digital_instruments.ini
     di_parents: Set[str] = set()
+    parent_weights: Dict[str, float] = {}
+    parent_items: Dict[str, List[Tuple[Tuple[float, float, float], float]]] = {}
+    type_weight_map = {
+        "GEAR": 6.0,
+        "SPEED": 5.0,
+        "RPM": 5.0,
+        "LAPTIME": 2.5,
+        "DELTA": 2.0,
+        "FUEL": 1.5,
+        "BOOST": 1.5,
+        "TURBO": 1.5,
+        "WATER": 1.0,
+        "OIL": 1.0,
+        "CLOCK": 0.3,
+    }
     for sec in di.values():
-        if isinstance(sec, dict):
-            par = (sec.get("PARENT") or "").strip().upper()
-            if par:
-                di_parents.add(par)
+        if not isinstance(sec, dict):
+            continue
+        par = (sec.get("PARENT") or "").strip().upper()
+        if not par:
+            continue
+        di_parents.add(par)
+        itype = (sec.get("TYPE") or "").strip().upper()
+        w = next((val for k, val in type_weight_map.items() if k in itype), 1.0)
+        if any(k in par for k in ("CLOCK", "PASS", "SIDE")):
+            w *= 0.35
+        if any(k in par for k in ("CENTER", "MAIN", "PRIMARY", "CLUSTER", "DISPLAY_DATA_0")):
+            w *= 1.35
+        parent_weights[par] = parent_weights.get(par, 0.0) + w
+        pos_l = parse_vec3_str(sec.get("POSITION"), (0.0, 0.0, 0.0))
+        sz_l = max(0.004, min(0.08, parse_float_str(sec.get("SIZE"), 0.015)))
+        parent_items.setdefault(par, []).append((pos_l, sz_l))
+
+    # Resolve 3D world position & orientation of the highest-priority DISPLAY_DATA dummy node(s)
+    node_by_up: Dict[str, Tuple[int, object]] = {}
+    for ni, nd in enumerate(kn5.nodes):
+        up = nd.name.upper().strip()
+        if up in di_parents and np.all(np.isfinite(nd.world_matrix)):
+            node_by_up.setdefault(up, (ni, nd))
+
+    primary_anchor_name: Optional[str] = None
+    primary_anchor_pos: Optional[np.ndarray] = None
+    primary_anchor_mat: Optional[np.ndarray] = None
+    primary_anchor_in_steer: bool = False
+    ranked_parents = sorted(parent_weights.items(), key=lambda kv: kv[1], reverse=True)
+    for pname, _pw in ranked_parents:
+        if pname in node_by_up:
+            ni, nd = node_by_up[pname]
+            primary_anchor_name = pname
+            primary_anchor_mat = nd.world_matrix.astype(np.float64)
+            primary_anchor_pos = primary_anchor_mat[3, :3].astype(np.float32)
+            # Check ancestor chain for steering wheel attachment
+            cur = ni
+            while cur >= 0:
+                an = kn5.nodes[cur].name.upper()
+                if an in ("STEER_HR", "STEERING_WHEEL", "STEER_BASE") or an.startswith("STEER_HR"):
+                    primary_anchor_in_steer = True
+                    break
+                cur = kn5.nodes[cur].parent_idx
+            break
 
     sx = float(steer_pivot[0]) if steer_pivot is not None else 0.0
     candidates: List[Tuple[float, str, float, np.ndarray, np.ndarray]] = []
@@ -477,11 +538,28 @@ def discover_display_meshes(
         mname = (mat.name if mat else "").lower()
         mshader = (mat.shader if mat else "").lower()
         path_low = km.node_path.lower()
+        leaf_low = leaf.lower()
 
-        # Skip exterior, glass, mirrors, needles, tyres
+        # Skip exterior, glass/cover lenses, mirrors, needles, tyres, and multilayer dashboard plastics
         if any(bad in path_low for bad in ("driver:", "wheel_", "rim_", "tyre_", "disc_", "hub_", "collider", "cockpit_lr")):
             continue
-        if "windscreen" in mshader or "glass" in mname or "window" in mname or "mirro" in mname:
+        if (
+            "windscreen" in mshader
+            or "multilayer" in mshader
+            or "glass" in mname
+            or "glass" in leaf_low
+            or "window" in mname
+            or "window" in leaf_low
+            or "mirro" in mname
+        ):
+            continue
+        # Never overwrite backlit analog dial faces / switch decals with INT_DISPLAY when no LCD token is present
+        has_explicit_lcd_hint = (
+            any(k in leaf for k in ("DISPLAY", "LCD", "MOTEC", "SCREEN"))
+            or any(k in mname for k in ("display", "lcd", "motec", "screen"))
+            or any(t in di_parents for t in tokens)
+        )
+        if not has_explicit_lcd_hint and any(k in mname or k in leaf_low for k in ("decal", "dial", "gauge", "dashboard", "plastic")):
             continue
 
         # Track AC1 floating 4-vertex overlay quads (e.g. 499P DISPLAY_TRANSPARENTE / LCD_LF..LR, Fiesta SPEEDBKG)
@@ -499,7 +577,8 @@ def discover_display_meshes(
         if is_led_or_tag:
             continue
 
-        bb = _driver_component_bbox(km, sx)
+        anchor_x = float(primary_anchor_pos[0]) if primary_anchor_pos is not None else sx
+        bb = _driver_component_bbox(km, anchor_x)
         if bb is None:
             continue
         bmin, bmax, center = bb
@@ -527,20 +606,42 @@ def discover_display_meshes(
             score += 15.0
 
         # Exact screen node/material indicators
-        exact_screen_tokens = ("DISPLAY", "DISPLAY1", "GEO_DISPLAY1", "LCDSCREEN", "G_LCD", "MOTEC", "SCREEN", "INT_LCD")
+        exact_screen_tokens = (
+            "DISPLAY", "DISPLAY1", "GEO_DISPLAY", "GEO_DISPLAY1", "GEO_DISPLAY_FRONT",
+            "LCDSCREEN", "G_LCD", "G_LCD_CENTER", "MOTEC", "SCREEN", "INT_LCD", "LCD",
+        )
         if any(t in exact_screen_tokens for t in tokens):
             score += 55.0
         elif any(k in leaf for k in ("DISPLAY", "LCD", "MOTEC", "SCREEN")) and "DISPLAY2" not in leaf:
             score += 40.0
 
-        if mname in ("display", "int_display", "int_lcd", "motec", "fiesta17_lcd", "lcd", "screen"):
+        if mname in ("display", "int_display", "int_display_new", "int_lcd", "motec", "fiesta17_lcd", "lcd", "screen"):
             score += 45.0
         elif any(k in mname for k in ("display", "lcd", "motec", "screen")) and "alfa" not in mname and "trasp" not in mname:
             score += 22.0
 
+        # Prefer main center/front cluster LCD over side/passenger/clock screens
+        if any(k in leaf for k in ("CENTER", "FRONT", "MAIN", "PRIMARY")):
+            score += 18.0
+        if any(k in leaf for k in ("SIDE", "PASS", "CLOCK")) or "display2" in path_low or "display2" in mname:
+            score -= 22.0
+
         # Referenced directly as PARENT in digital_instruments.ini (e.g. S2000 INT_Orange, Fiesta display)
         if any(t in di_parents for t in tokens):
             score += 38.0
+
+        # 3D proximity to the primary DISPLAY_DATA anchor node from digital_instruments.ini!
+        if primary_anchor_pos is not None:
+            gap_vec = np.maximum(0.0, np.maximum(bmin - primary_anchor_pos, primary_anchor_pos - bmax))
+            dist_to_box = float(np.linalg.norm(gap_vec))
+            if dist_to_box <= 0.025:
+                score += 55.0
+            elif dist_to_box <= 0.065:
+                score += 35.0
+            elif dist_to_box <= 0.160:
+                score += 16.0
+            elif dist_to_box > 0.350:
+                score -= 25.0
 
         # Penalize secondary passenger/telemetry screens far from driver steering column X
         if steer_pivot is not None:
@@ -550,15 +651,15 @@ def discover_display_meshes(
             elif dx_driver > 0.32:
                 score -= 25.0
 
-        # Penalize overly complex meshes (whole dashboards with >250 verts) and alpha-blended sheets
-        if len(km.positions) > 250:
-            score -= 40.0
+        # Penalize overly complex meshes (whole dashboards/trim with >220 verts) and alpha-blended sheets
+        if len(km.positions) > 220:
+            score -= 45.0
         if mat and (mat.blend_mode == 1 or mat.alpha_tested):
             score -= 20.0
-        if "display2" in path_low or "display2" in mname:
-            score -= 30.0
+        if any(k in leaf_low for k in ("body", "cockpit", "interior", "dash_base")) and "display" not in mname and "lcd" not in mname:
+            score -= 25.0
 
-        if score >= 50.0:
+        if score >= 55.0:
             aspect = max(0.75, min(3.2, screen_w / max(screen_h, 0.02)))
             candidates.append((score, km.node_path, aspect, bmin, bmax))
 
@@ -588,6 +689,51 @@ def discover_display_meshes(
             _, _, ctr = bb
             if bool(np.all(ctr >= lo) and np.all(ctr <= hi)):
                 res.overlay_skip_paths.add(km.node_path)
+    elif primary_anchor_name is not None and primary_anchor_mat is not None and primary_anchor_pos is not None:
+        # Synthetic planar Coherent UI screen quad at DISPLAY_DATA when the AC1 LCD is merged into
+        # a large cockpit mesh (e.g. Kunos ks_porsche_911_gt3_rs, lotus_exige_240)
+        items = parent_items.get(primary_anchor_name) or [((0.0, 0.0, 0.0), 0.018)]
+        rot = primary_anchor_mat[:3, :3]
+        trans = primary_anchor_mat[3, :3]
+        w_pts = []
+        max_sz = 0.015
+        for lp, sz in items:
+            lp_v = np.array(lp, dtype=np.float64)
+            w_pts.append(lp_v @ rot + trans)
+            max_sz = max(max_sz, sz)
+        w_arr = np.vstack(w_pts)
+        ctr = 0.5 * (w_arr.min(axis=0) + w_arr.max(axis=0))
+
+        # Derive screen right (-X viewer right), up (+Y), and driver-facing normal (-Z) from node rotation
+        nrm = rot[2].copy()
+        nl = float(np.linalg.norm(nrm))
+        nrm = nrm / nl if nl > 1e-5 else np.array([0.0, 0.15, -0.988], dtype=np.float64)
+        if nrm[2] > 0.0:
+            nrm = -nrm
+        u_right = np.cross(nrm, np.array([0.0, 1.0, 0.0], dtype=np.float64))
+        rl = float(np.linalg.norm(u_right))
+        u_right = u_right / rl if rl > 1e-5 else np.array([-1.0, 0.0, 0.0], dtype=np.float64)
+        if u_right[0] > 0.0:
+            u_right = -u_right
+        u_up = np.cross(nrm, u_right)
+        ul = float(np.linalg.norm(u_up))
+        u_up = u_up / ul if ul > 1e-5 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        if u_up[1] < 0.0:
+            u_up = -u_up
+
+        rel = w_arr - ctr
+        span_r = float((rel @ u_right).max() - (rel @ u_right).min()) + max_sz * 3.5
+        span_u = float((rel @ u_up).max() - (rel @ u_up).min()) + max_sz * 2.2
+        quad_w = max(0.068, min(0.200, span_r))
+        quad_h = max(0.036, min(0.105, span_u))
+        # Offset 2.5 mm toward driver along face normal so it never Z-fights with cluster face
+        ctr_out = ctr + nrm * 0.0025
+        res.synthetic_quad_center = (float(ctr_out[0]), float(ctr_out[1]), float(ctr_out[2]))
+        res.synthetic_quad_right = (float(u_right[0]), float(u_right[1]), float(u_right[2]))
+        res.synthetic_quad_up = (float(u_up[0]), float(u_up[1]), float(u_up[2]))
+        res.synthetic_quad_size = (float(quad_w), float(quad_h))
+        res.synthetic_quad_bone = "STEER_BASE" if primary_anchor_in_steer else "COCKPIT_HR"
+        res.screen_aspect = max(0.75, min(3.2, quad_w / max(quad_h, 0.02)))
 
     return res
 

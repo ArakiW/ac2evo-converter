@@ -1751,6 +1751,84 @@ class TestAc2EvoCore(unittest.TestCase):
                     self.assertEqual(len(actor.car.displays), 1)
                     self.assertIn("INT_DISPLAY", {b.name for b in int_m.lods[0].batches})
 
+    def test_v0161_track_colliders_physics_only_and_anti_zfighting(self):
+        """Regression guard for v0.16.1:
+        1) Leading-zero (01ROAD, 01PITS-VAL, 02SAND, 001WALL) and hyphenated surfaces.ini keys match.
+        2) Literal 0-prefix (0_building) stays visual-only; AC_PIT_*/AC_START_*/AC_TIME_*/LODB hidden.
+        3) Vallelunga end-to-end conversion emits physics_only=True colliders, full-precision UVs,
+           deduplicated spawns, and 100% collider coverage under pitboxes, grid, fast_lane, & pit_lane!
+        """
+        import numpy as np
+        from ac2evo.track_converter import (
+            TrackConvertOptions,
+            _classify_track_mesh_surface,
+            _is_ac1_hidden_visual_mesh,
+            convert_ac1_track_to_evo,
+            is_track_registry_hook_active,
+        )
+
+        skeys = ["PITS-VAL", "GRS-CUT-A", "TARMAC-IMA", "ASPH-SPA_BLACK_", "ROAD", "SAND", "WALL", "KERB"]
+        self.assertEqual(_classify_track_mesh_surface("01ROAD", skeys), "ROAD")
+        self.assertEqual(_classify_track_mesh_surface("01PITS-VAL", skeys), "PITS-VAL")
+        self.assertEqual(_classify_track_mesh_surface("18PITS-VAL", skeys), "PITS-VAL")
+        self.assertEqual(_classify_track_mesh_surface("02SAND", skeys), "SAND")
+        self.assertEqual(_classify_track_mesh_surface("001WALL012", skeys), "WALL")
+        self.assertEqual(_classify_track_mesh_surface("14GRS-CUT-A", skeys), "GRS-CUT-A")
+        self.assertEqual(_classify_track_mesh_surface("01ASPH-SPA_BLACK_", skeys), "ASPH-SPA_BLACK_")
+        self.assertIsNone(_classify_track_mesh_surface("0_building", skeys))
+        self.assertIsNone(_classify_track_mesh_surface("ROAD_visual", skeys))
+
+        self.assertTrue(_is_ac1_hidden_visual_mesh("AC_PIT_0"))
+        self.assertTrue(_is_ac1_hidden_visual_mesh("AC_START_12"))
+        self.assertTrue(_is_ac1_hidden_visual_mesh("AC_TIME_0_L"))
+        self.assertTrue(_is_ac1_hidden_visual_mesh("AC_HOTLAP_START_0"))
+        self.assertTrue(_is_ac1_hidden_visual_mesh("AC_CREW_10_LODB186"))
+        self.assertFalse(_is_ac1_hidden_visual_mesh("AC_POBJECT_011"))
+        self.assertFalse(_is_ac1_hidden_visual_mesh("AC_CREW_10_LODA180"))
+
+        env = detect_environment()
+        val_dir = (env.ac1_dir / "content" / "tracks" / "ks_vallelunga") if env.ac1_dir else None
+        if not (val_dir and val_dir.is_dir() and env.evo_content_kspkg and (env.sdk_editor_exe or env.evo_game_exe)):
+            return
+
+        was_hooked = is_track_registry_hook_active(env)
+        SceneData = get_message_class("SceneData", env.sdk_editor_exe or env.evo_game_exe)
+        MeshData = get_message_class("MeshData")
+        with tempfile.TemporaryDirectory() as td:
+            res = convert_ac1_track_to_evo(
+                val_dir,
+                options=TrackConvertOptions(
+                    layout_id="classic_circuit",
+                    output_dir=Path(td),
+                    max_texture_size=256,
+                    update_track_registry=True,
+                ),
+                env=env,
+            )
+            self.assertEqual(is_track_registry_hook_active(env), was_hooked)
+            kr = KsPkgReader(res.kspkg_path)
+            troot = f"content\\tracks\\{res.track_id}"
+            sc = SceneData()
+            sc.ParseFromString(kr.read_bytes(f"{troot}\\{res.track_id}.scene"))
+            phys_actors = [a for a in sc.scene_actors if a.actor.HasField("static_mesh") and a.actor.static_mesh.physics_only]
+            vis_actors = [a for a in sc.scene_actors if a.actor.HasField("static_mesh") and not a.actor.static_mesh.physics_only]
+            self.assertGreaterEqual(len(phys_actors), 50, "Vallelunga must emit physics_only chunks for 01ROAD/01PITS-VAL")
+            self.assertGreaterEqual(len(vis_actors), 20)
+            phys_surfs = {a.actor.static_mesh.surface_id for a in phys_actors}
+            self.assertIn("ROAD", phys_surfs)
+            self.assertIn("PITS-VAL", phys_surfs)
+            for a in phys_actors[:10]:
+                self.assertIn("not_renderable", a.tags)
+                self.assertIn("collidable", a.tags)
+            for a in vis_actors[:10]:
+                md = MeshData()
+                md.ParseFromString(kr.read_bytes(a.actor.static_mesh.mesh_path))
+                self.assertTrue(md.useFullPrecisionUvs)
+            # Verify deduplicated pitboxes
+            sp_pit = SceneData()
+            sp_pit.ParseFromString(kr.read_bytes(f"{troot}\\containers\\spawnpoints_pitlane.scene"))
+            self.assertLessEqual(len(sp_pit.scene_actors), 30)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -8,7 +8,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-VERSION = "0.16.0"
+VERSION = "0.16.1"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ICO_PATH = REPO_ROOT / "ac2evo" / "assets" / "ac2evo.ico"
 ENTRY_SCRIPT = REPO_ROOT / "scripts" / "ac2evo_entry.py"
@@ -74,6 +74,15 @@ This archive is a standalone, Python-free Windows release.
   mods are automatically detected and skipped (no DRM bypass).
 
 [What's New in v{VERSION}]
+- Track Physics Colliders & Anti-Flicker Overhaul (v0.16.1): Fixed AC1
+  leading-zero & hyphenated collider prefixes (01ROAD, 01PITS-VAL, 02SAND,
+  01WALL, 17PITS-MNZ, 01ASPH-SPA_BLACK_, etc.) so cars no longer fall into
+  the void exiting pits; marked non-renderable AC1 physics meshes with
+  official Kunos physics_only=True + not_renderable (eliminating road
+  Z-fighting flicker); hid AC1 locator cubes (AC_PIT_*, AC_START_*, AC_TIME_*),
+  lifted coplanar groove/skidmark decals (+1.5 cm), enabled full-precision
+  track UVs & infinite lodOut, and auto-disambiguated vanilla track names
+  (e.g. Monza (AC1), Imola (AC1)). Verified across 14 tracks/layouts.
 - Full Bilingual UI (English / 中文): Auto-detects Windows OS language on
   first launch with live 1-click "EN / 中文" switching (incorporating
   community English UI translations & Qt layout polish from PR #1).
@@ -124,6 +133,7 @@ README_CN = f"""================================================================
 - 提示：非完美，仅供参考和方便移植；使用 CSP 第三方加密锁定的 KN5 模组会自动识别并跳过。
 
 【v{VERSION} 重点更新】
+- 赛道碰撞体与防闪烁全面修复（v0.16.1 新增）：修复 AC1 前导 0 与带连字符的物理路面命名识别（01ROAD、01PITS-VAL、02SAND、01WALL、17PITS-MNZ、01ASPH-SPA_BLACK_ 等），彻底解决 Vallelunga 等赛道开出维修区掉进虚空问题；为不可见物理路面设置官方 physics_only=True 与 not_renderable 彻底消除重面闪烁（Z-fighting）；隐藏 AC_PIT_*/AC_START_*/AC_TIME_* 辅助方块并去重出生点；对同平面胎痕（groove/skid）自动抬升 1.5 cm；启用全精度赛道 UV 与无限视距，并为与 AC EVO 原版重名的赛道自动追加 (AC1) 消歧（已实测通过 14 条赛道/布局）。
 - 完整中英双语界面（中文 / English）：自动跟随 Windows 系统语言，支持顶栏一键实时切换并记忆偏好；整合社区 PR #1 英文翻译、Qt 宽屏/缩窄排版细节修复与源码 venv 启动脚本。
 - 修复 AC EVO 0.10.2+ Mod 赛道不显示问题：补齐官方 Content_TestStage_LiveContent (10) 与 5 行全模式布局结构、官方赛道图命名规范，并在赛道工位提供原子化、可逐字节 SHA-256 还原的 3 条目 Track Registry Hook（支持一键「恢复原版 content.kspkg」）。
 - 修复软件内启动游戏报 Steam 权限错误：改为调用 steam://rungameid/3058630 启动 AC EVO，彻底解决 "User has not permission to run this product"。

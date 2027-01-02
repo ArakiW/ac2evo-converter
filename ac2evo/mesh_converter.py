@@ -942,13 +942,25 @@ class _LodAccumulator:
         return len(cat_pos), len(cat_idx) // 3, bmin, bmax
 
 
-def _finalize_mesh_data(lods_data: List[Tuple[float, _LodAccumulator]], is_collider: bool = False) -> Tuple[bytes, int, int, Tuple[float, float, float], Tuple[float, float, float]]:
+def _finalize_mesh_data(
+    lods_data: List[Tuple[float, _LodAccumulator]],
+    is_collider: bool = False,
+    *,
+    use_full_precision_uvs: bool = False,
+    lod_out: Optional[float] = 1000.0,
+    is_ground: bool = False,
+) -> Tuple[bytes, int, int, Tuple[float, float, float], Tuple[float, float, float]]:
     MeshData = get_message_class("MeshData")
     md = MeshData()
     md.type = 0
     md.isVisible = True
     md.isRenderable = True
-    md.lodOut = 1000.0
+    if lod_out is not None and lod_out > 0.0:
+        md.lodOut = float(lod_out)
+    if use_full_precision_uvs and "useFullPrecisionUvs" in md.DESCRIPTOR.fields_by_name:
+        md.useFullPrecisionUvs = True
+    if is_ground and "irradianceVolumeGroundLevel" in md.DESCRIPTOR.fields_by_name:
+        md.irradianceVolumeGroundLevel = True
 
     total_v0 = 0
     total_t0 = 0

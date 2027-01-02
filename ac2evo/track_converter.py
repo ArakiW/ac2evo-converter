@@ -21,7 +21,7 @@ import time
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -426,20 +426,62 @@ def _parse_surfaces(surfaces_ini: Optional[Path]) -> Dict[str, Dict[str, float |
 
 
 def _classify_track_mesh_surface(mesh_name: str, surface_keys: List[str]) -> Optional[str]:
-    """Return surfaceId if mesh is an AC1 physics surface (leading digit 1..9 + KEY), else None."""
+    """Return surfaceId if mesh is an AC1 physics surface (numeric prefix >= 1 + KEY), else None.
+
+    Matches official AC1 atoi() rules: leading-zero positive integers like `01ROAD`, `01PITS-VAL`,
+    `02SAND`, `001WALL` ARE valid colliders, while literal `0` alone (e.g. `0_building`) is visual-only.
+    Preserves hyphenated/alphanumeric surfaces.ini keys (`PITS-VAL`, `GRS-CUT-A`, `TARMAC-IMA`, etc.).
+    """
     up = mesh_name.upper().strip()
-    m = re.match(r"^([1-9]\d*)([A-Z_]+)", up)
+    m = re.match(r"^(0*[1-9]\d*)([A-Z0-9_-]+)", up)
     if not m:
         return None
     rest = m.group(2)
-    # Longest key match first so PITLANE beats PIT and TARMACA beats TARMAC
+    # Longest key match first so PITS-VAL / PITLANE beats PIT and TARMAC-IMA beats TARMAC
     for key in sorted(surface_keys, key=len, reverse=True):
         if rest.startswith(key):
             return key
-    for fallback in ("ROAD", "KERB", "CURB", "GRASS", "SAND", "GRAVEL", "WALL", "PIT"):
+    for fallback in (
+        "ROAD", "TARMAC", "ASPH", "PITLANE", "PITS", "PIT",
+        "KERB", "CURB", "CONC", "GRASS", "SAND", "GRAVEL", "DIRT", "ASTRO", "WALL", "OUT",
+    ):
         if fallback in rest:
             return fallback
     return "ROAD"
+
+
+_AC1_HIDDEN_LOCATOR_PREFIXES = (
+    "AC_PIT_",
+    "AC_START_",
+    "AC_HOTLAP_START",
+    "AC_TIME_",
+    "AC_AB_START",
+    "AC_AB_FINISH",
+    "AC_AUDIO_",
+)
+
+
+def _is_ac1_hidden_visual_mesh(mesh_name: str) -> bool:
+    """Return True for AC1 engine locator cubes / duplicate pit-crew LODs never rendered in-game."""
+    up = mesh_name.upper().strip()
+    if any(up.startswith(pref) for pref in _AC1_HIDDEN_LOCATOR_PREFIXES):
+        return True
+    if up.startswith("AC_CREW_") and "_LODB" in up:
+        return True
+    return False
+
+
+def _is_coplanar_road_decal(mesh: Ac1Mesh, mat: Optional[Ac1Material]) -> bool:
+    """Return True for AC1 road grooves, skidmarks, scratches and depth-write-off ground overlays."""
+    if mat is None:
+        return False
+    if mat.depth_mode != 0:
+        return True
+    if mat.blend_mode == 1:
+        hint = f"{mesh.name} {mat.name} {mat.shader}".lower()
+        if any(k in hint for k in ("groove", "skid", "scratch", "rubber", "decal", "tiremark", "tyremark", "road_line", "whiteline")):
+            return True
+    return False
 
 
 def _transform_track_mesh(
@@ -500,6 +542,7 @@ def _convert_track_materials(
     track_id: str,
     kn5_list: List[Ac1Kn5],
     max_tex_dim: int = 1024,
+    used_mat_keys: Optional[Set[Tuple[int, int]]] = None,
 ) -> Tuple[Dict[str, bytes], Dict[Tuple[int, int], Tuple[str, str]], int, int]:
     """Convert all materials & textures across all loaded track KN5 files into ACE UberMaterial + 64KB textures."""
     MaterialData = get_message_class("MaterialData")
@@ -552,6 +595,8 @@ def _convert_track_materials(
     for ki, kn5 in enumerate(kn5_list):
         local_tex = {k.lower(): v.data for k, v in kn5.textures.items() if v.data}
         for mi, mat in enumerate(kn5.materials):
+            if used_mat_keys is not None and (ki, mi) not in used_mat_keys:
+                continue
             base_stem = sanitize_name(mat.name or f"tmat_{ki}_{mi}", max_len=44)
             cnt = used_mat_names.get(base_stem, 0)
             used_mat_names[base_stem] = cnt + 1
@@ -561,7 +606,10 @@ def _convert_track_materials(
             sh = mat.shader.lower()
             nm = mat.name.lower()
             is_fence = any(k in nm or k in sh for k in ("fence", "net", "wire", "mesh_alpha"))
-            is_foliage = any(k in nm or k in sh for k in ("tree", "leaf", "leaves", "bush", "foliage", "grass_billboard", "hedge", "shrub"))
+            is_foliage = any(
+                k in nm or k in sh
+                for k in ("kstree", "ksgrass", "bbgrass", "tree", "leaf", "leaves", "bush", "foliage", "grass_billboard", "hedge", "shrub")
+            )
             is_alpha_blend = mat.blend_mode == 1 or "alpha" in sh or "transparent" in sh
             is_alpha_test = mat.alpha_tested or mat.blend_mode == 2 or is_foliage or is_fence
 
@@ -581,7 +629,8 @@ def _convert_track_materials(
                             return tname, raw
                 return None, None
 
-            diff_name, diff_raw = _lookup_slot("txDiffuse", "txDetail", "txMask")
+            # Never use RGB splatmap txMask as visible BaseColorMap!
+            diff_name, diff_raw = _lookup_slot("txDiffuse", "txDetail", "txDetailR")
             nrm_name, nrm_raw = _lookup_slot("txNormal", "txNormalDetail")
             maps_name, maps_raw = _lookup_slot("txMaps", "txRoughness")
 
@@ -791,6 +840,7 @@ def _extract_ac1_empties(
         "hotlap": [],
         "time": [],
     }
+    seen_keys: Set[Tuple[str, str]] = set()
     for kn5, off in zip(kn5_list, offsets):
         for node in kn5.nodes:
             up = node.name.upper().strip()
@@ -802,14 +852,18 @@ def _extract_ac1_empties(
             p = m[3, :3] + off
             pos = (float(p[0]), float(p[1]), float(p[2]))
             rot = _matrix_to_euler_deg(m)
+            kind: Optional[str] = None
             if up.startswith("AC_START_"):
-                found["grid"].append((up, pos, rot))
+                kind = "grid"
             elif up.startswith("AC_PIT_"):
-                found["pit"].append((up, pos, rot))
+                kind = "pit"
             elif up.startswith("AC_HOTLAP_START"):
-                found["hotlap"].append((up, pos, rot))
+                kind = "hotlap"
             elif up.startswith("AC_TIME_") or up.startswith("AC_AB_START") or up.startswith("AC_AB_FINISH"):
-                found["time"].append((up, pos, rot))
+                kind = "time"
+            if kind and (kind, up) not in seen_keys:
+                seen_keys.add((kind, up))
+                found[kind].append((up, pos, rot))
 
     def _num_key(item: Tuple[str, Tuple[float, float, float], Tuple[float, float, float]]) -> Tuple[int, str]:
         m = re.search(r"(\d+)", item[0])
@@ -1182,12 +1236,13 @@ def sync_track_registry_kspkg(
     stage_enum = TCData.DESCRIPTOR.fields_by_name["test_stage"].enum_type
     live_stage = next((v.number for v in stage_enum.values if v.name == "Content_TestStage_LiveContent"), 10)
 
-    existing_track_names = {ln.track_content.name.lower() for ln in tracks_td.preset.lines if ln.HasField("track_content")}
+    vanilla_track_names = {ln.track_content.name.lower() for ln in tracks_td.preset.lines if ln.HasField("track_content")}
+    registered_track_names = set(vanilla_track_names)
     next_backend_id = 5000
 
     for _mp, meta in active_metas:
         tid = str(meta.get("track_id") or "").strip()
-        tname = str(meta.get("display_name") or tid)
+        base_tname = str(meta.get("display_name") or tid)
         lname = str(meta.get("layout_name") or "Main")
         length_m = max(500, int(meta.get("length_m") or 2500))
         max_drv = max(2, int(meta.get("grid_slots") or meta.get("pitboxes") or 16))
@@ -1197,7 +1252,17 @@ def sync_track_registry_kspkg(
         min_z = float(meta.get("bounds_min_z", -500.0))
         k_mult = max(100.0, float(meta.get("bounds_span", 1000.0)))
 
-        if tname.lower() not in existing_track_names:
+        # Disambiguate if display_name collides with a vanilla AC EVO track (e.g. Monza / Imola / Laguna Seca)
+        # or another installed AC1 track package so AC EVO always loads the converted .scene!
+        tname = base_tname
+        if tname.lower() in registered_track_names:
+            cand_ac1 = f"{base_tname} (AC1)"
+            if cand_ac1.lower() not in registered_track_names:
+                tname = cand_ac1
+            else:
+                tname = f"{base_tname} ({tid})"
+
+        if tname.lower() not in registered_track_names:
             line = tracks_td.preset.lines.add()
             tc = line.track_content
             tc.name = tname
@@ -1211,7 +1276,7 @@ def sync_track_registry_kspkg(
             tc.timezone = 2  # TimeZone_Italy
             tc.is_release = True
             tc.is_testing_disabled = False
-            existing_track_names.add(tname.lower())
+            registered_track_names.add(tname.lower())
 
         bid = next_backend_id
         next_backend_id += 1
@@ -1387,19 +1452,36 @@ def convert_ac1_track_to_evo(
         if fast_spline is None:
             warnings.append("No fast_lane.ai found; synthesized fallback track center line.")
 
+        # Pre-scan which (kn5_idx, mat_id) pairs are actually used by renderable meshes so dummy
+        # collider-only materials (e.g. wall02 on 1.kn5) don't bloat VRAM or .kspkg size!
+        renderable_mat_keys: Set[Tuple[int, int]] = set()
+        for ki, kn5 in enumerate(kn5_list):
+            for mesh in kn5.meshes:
+                if len(mesh.positions) < 3 or len(mesh.indices) < 3:
+                    continue
+                if not mesh.visible or not mesh.renderable:
+                    continue
+                if _is_ac1_hidden_visual_mesh(mesh.name):
+                    continue
+                renderable_mat_keys.add((ki, mesh.material_id))
+
         # 3. Convert materials & textures (UberMaterial + 64KB linear-tiled .texturemips)
         report(36, "Converting track PBR materials & 64KB tiled textures...")
         pkg_files, mat_lookup, mat_count, tex_count = _convert_track_materials(
             track_id=track_id,
             kn5_list=kn5_list,
             max_tex_dim=opts.max_texture_size,
+            used_mat_keys=renderable_mat_keys,
         )
 
-        # 4. Partition track meshes into spatial collidable surface chunks + visual scenery chunks
+        # 4. Partition track meshes into:
+        #    (a) invisible physics-only surface colliders (`physics_only=True`, zero Z-fighting!)
+        #    (b) visible + collidable surface chunks
+        #    (c) visual scenery chunks
         report(54, "Partitioning 3D track geometry & physics surface colliders into spatial chunks...")
         cell_m = max(80.0, float(opts.spatial_cell_m))
-        # (is_collider, surface_id_or_vis, gx, gz) -> _LodAccumulator
-        chunk_accs: Dict[Tuple[bool, str, int, int], _LodAccumulator] = {}
+        # (is_collider, is_physics_only, surface_id_or_vis, gx, gz) -> _LodAccumulator
+        chunk_accs: Dict[Tuple[bool, bool, str, int, int], _LodAccumulator] = {}
 
         for ki, (kn5, off) in enumerate(zip(kn5_list, kn5_offsets)):
             for mesh in kn5.meshes:
@@ -1407,44 +1489,72 @@ def convert_ac1_track_to_evo(
                     continue
                 surf_id = _classify_track_mesh_surface(mesh.name, surface_keys)
                 is_col = surf_id is not None
-                # Skip invisible non-collidable helpers
-                if not is_col and (not mesh.visible or not mesh.renderable):
-                    continue
+                is_rend = bool(mesh.visible and mesh.renderable)
+                # Skip invisible non-collidable helpers and AC1 engine locator cubes (AC_PIT_*, AC_START_*, etc.)
+                if not is_col:
+                    if not is_rend or _is_ac1_hidden_visual_mesh(mesh.name):
+                        continue
+                is_phys_only = bool(is_col and not is_rend)
+
                 pos, nrm, uv, tan4, idx = _transform_track_mesh(mesh, off)
                 if len(pos) < 3 or len(idx) < 3:
                     continue
+
+                # Lift coplanar AC1 road decals (groove / skidmarks / depth_mode=1) by +1.5 cm along normal
+                # so they never Z-fight against visual asphalt in AC EVO!
+                if not is_col and 0 <= mesh.material_id < len(kn5.materials):
+                    ac_mat = kn5.materials[mesh.material_id]
+                    if _is_coplanar_road_decal(mesh, ac_mat) and float(np.mean(nrm[:, 1])) > 0.5:
+                        pos = pos + nrm * np.float32(0.015)
+
                 cx = float(pos[:, 0].mean())
                 cz = float(pos[:, 2].mean())
                 gx = int(math.floor(cx / cell_m))
                 gz = int(math.floor(cz / cell_m))
 
-                bname, mat_path = mat_lookup.get((ki, mesh.material_id), ("TRACK_MAT", ""))
-                if not mat_path:
-                    continue
-                key = (is_col, surf_id or "VIS", gx, gz)
+                if is_phys_only:
+                    # Match official Kunos physics_only colliders (box_phys_floor / box_wall_race)
+                    bname, mat_path = (f"PHYS_{surf_id}", "editor/default.material")
+                else:
+                    bname, mat_path = mat_lookup.get((ki, mesh.material_id), ("TRACK_MAT", ""))
+                    if not mat_path:
+                        continue
+                key = (is_col, is_phys_only, surf_id or "VIS", gx, gz)
                 if key not in chunk_accs:
                     chunk_accs[key] = _LodAccumulator([])
                 chunk_accs[key].add(bname, mat_path, pos, nrm, uv, tan4, idx)
 
         # Serialize spatial chunk .mesh files and collect scene static_mesh specs
-        mesh_actors: List[Tuple[str, str, Optional[str], Tuple[float, float, float], Tuple[float, float, float]]] = []
+        # (m_stem, m_rel, surf_id, is_physics_only, bmin, bmax)
+        mesh_actors: List[Tuple[str, str, Optional[str], bool, Tuple[float, float, float], Tuple[float, float, float]]] = []
         total_tris = 0
         g_min = np.array([1e9, 1e9, 1e9], dtype=np.float32)
         g_max = np.array([-1e9, -1e9, -1e9], dtype=np.float32)
         collider_chunks = 0
 
-        for idx_c, ((is_col, tag, gx, gz), acc) in enumerate(sorted(chunk_accs.items())):
+        for idx_c, ((is_col, is_phys_only, tag, gx, gz), acc) in enumerate(sorted(chunk_accs.items())):
             if acc.is_empty:
                 continue
-            mbytes, _nv, nt, bmin, bmax = _finalize_mesh_data([(0.0, acc)], is_collider=False)
+            mbytes, _nv, nt, bmin, bmax = _finalize_mesh_data(
+                [(0.0, acc)],
+                is_collider=is_phys_only,
+                use_full_precision_uvs=not is_phys_only,
+                lod_out=None,
+                is_ground=is_col and not is_phys_only,
+            )
             total_tris += nt
             g_min = np.minimum(g_min, np.array(bmin, dtype=np.float32))
             g_max = np.maximum(g_max, np.array(bmax, dtype=np.float32))
-            prefix = f"col_{tag.lower()}" if is_col else "vis"
+            if is_phys_only:
+                prefix = f"phys_{sanitize_name(tag.lower(), 20)}"
+            elif is_col:
+                prefix = f"col_{sanitize_name(tag.lower(), 20)}"
+            else:
+                prefix = "vis"
             m_stem = f"{prefix}_{idx_c:03d}"
             m_rel = f"{track_root}\\static_meshes\\{m_stem}.mesh"
             pkg_files[m_rel] = mbytes
-            mesh_actors.append((m_stem, m_rel, tag if is_col else None, bmin, bmax))
+            mesh_actors.append((m_stem, m_rel, tag if is_col else None, is_phys_only, bmin, bmax))
             if is_col:
                 collider_chunks += 1
 
@@ -1590,12 +1700,14 @@ def convert_ac1_track_to_evo(
             sa_tl.actor.track_layout.start_position.x, sa_tl.actor.track_layout.start_position.y, sa_tl.actor.track_layout.start_position.z = float(sp0[0]), float(sp0[1]), float(sp0[2])
             sa_tl.actor.track_layout.end_position.x, sa_tl.actor.track_layout.end_position.y, sa_tl.actor.track_layout.end_position.z = float(sp1[0]), float(sp1[1]), float(sp1[2])
 
-        # 5e. StaticMesh actors (visual & collidable physics chunks)
-        for m_stem, m_rel, surf_id, bmin, bmax in mesh_actors:
+        # 5e. StaticMesh actors (visual, visible+collidable, and invisible physics_only collider chunks)
+        for m_stem, m_rel, surf_id, is_phys_only, bmin, bmax in mesh_actors:
             sa = sc.scene_actors.add()
             sa.name = m_stem
             sa.enabled = True
             sa.tags.append("SMesh")
+            if is_phys_only:
+                sa.tags.append("not_renderable")
             if surf_id:
                 sa.tags.append("collidable")
             _set_scene_transform(sa.transform)
@@ -1607,6 +1719,8 @@ def convert_ac1_track_to_evo(
             sa.actor.static_mesh.mesh_path = m_rel
             if surf_id:
                 sa.actor.static_mesh.surface_id = surf_id
+                if is_phys_only:
+                    sa.actor.static_mesh.physics_only = True
                 sa.actor.static_mesh.collider.SetInParent()
 
         # 5f. Container references (default loaded layout + spawns + timelines)
@@ -1623,11 +1737,13 @@ def convert_ac1_track_to_evo(
 
         pkg_files[f"{track_root}\\{track_id}.scene"] = sc.SerializeToString()
 
-        # 6. UI Track Thumbnail & Vector/PNG Track Map (emit both official {track_slug}-{layout_slug} & {track_id}-main)
+        # 6. UI Track Thumbnail & Vector/PNG Track Map (emit official {track_slug}-{layout_slug}, AC1 disambiguated slug & {track_id}-main)
         report(84, "Generating UI trackmap SVG/texture & showroom thumbnail...")
         layout_label = layout.layout_id.upper() if layout.layout_id else "Main"
-        ui_slug = f"{_slug_ui_name(layout.display_name)}-{_slug_ui_name(layout_label)}"
-        ui_slugs = list(dict.fromkeys([ui_slug, f"{track_id}-main"]))
+        l_slug = _slug_ui_name(layout_label)
+        ui_slug = f"{_slug_ui_name(layout.display_name)}-{l_slug}"
+        ui_slug_ac1 = f"{_slug_ui_name(layout.display_name + ' (AC1)')}-{l_slug}"
+        ui_slugs = list(dict.fromkeys([ui_slug, ui_slug_ac1, f"{track_id}-main"]))
 
         svg_bytes, map_png_bytes = _build_trackmap_svg_and_png(fast_spline, layout.outline_png)
         tm_ct = convert_raw_texture(map_png_bytes, is_srgb=True, max_dim=512, source_name="trackmap.png")

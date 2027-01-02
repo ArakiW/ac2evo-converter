@@ -12,7 +12,7 @@
   &nbsp;|&nbsp;
   <a href="https://www.bilibili.com/video/BV1HcCmzFE8H/"><strong>Bilibili (中文演示 · BV1HcCmzFE8H)</strong></a>
   &nbsp;|&nbsp;
-  <a href="https://github.com/ArakiW/ac2evo-converter/releases"><strong>Download Portable EXE (v0.16.0)</strong></a>
+  <a href="https://github.com/ArakiW/ac2evo-converter/releases"><strong>Download Portable EXE (v0.16.1)</strong></a>
 </p>
 
 <p align="center">
@@ -53,7 +53,7 @@ Before running the converter, make sure you have installed via **Steam**:
 
 #### Option 1: Portable Windows EXE (Recommended — No Python Needed)
 
-1. Download the latest `AC2EVO_Converter_v0.16.0_win64.zip` from **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)**.
+1. Download the latest `AC2EVO_Converter_v0.16.1_win64.zip` from **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)**.
 2. **Extract the full archive** to any folder (keep `AC2EVO_Converter.exe` next to its `_internal` folder).
 3. Double-click `AC2EVO_Converter.exe` to launch **ac2evo Studio** — a **100% pure native Qt 6 + OpenGL 3.3 desktop application** (zero browser, zero Microsoft Edge, zero WebView2, zero local HTTP ports; automatically detects your Windows OS language **English / 中文** with a live 1-click switcher in the top bar; pass `--legacy-tk` for classic Tkinter).
 4. Drag-and-drop AC1 car/track **folders**, `.zip` archives, or ready `.kspkg` / `.json` mods directly onto the window, or pick from your scanned local AC1 library.
@@ -109,9 +109,13 @@ python -m ac2evo convert ks_pagani_huayra_bc --workspace
 python scripts/build_release_package.py
 ```
 
-### ✨ Core Highlights (v0.16.0)
+### ✨ Core Highlights (v0.16.1)
 
-- **Full Bilingual UI (`English / 中文`) & Venv Launchers (New in v0.16.0)**: Automatically detects your Windows display language on first launch (English on non-Chinese Windows, Chinese on Chinese Windows) and provides a live 1-click **`EN / 中文`** topbar toggle saved to `%LOCALAPPDATA%\ac2evo\settings.json`. Incorporates English UI translations, Qt layout polish, and `run_gui_from_source.bat` / `.ps1` virtual-environment launchers contributed by [Jashen Low](https://github.com/jashenlow) (PR #1) alongside full Chinese support and bilingual portable release guides.
+- **Track Physics Colliders, `physics_only` Z-Fighting Fix & Full-Precision Track UVs (New in v0.16.1)**:
+  - Fixed `_classify_track_mesh_surface()` to match AC1's `atoi()` leading-zero positive prefixes (`01ROAD`, `01PITS-VAL`, `02SAND`, `01WALL`, `001ROAD`, etc.) AND hyphenated `surfaces.ini` keys (`PITS-VAL`, `GRS-CUT-A`, `MONZA-ASPH`, `TARMAC-IMA`, `ASPH-SPA_BLACK_`, `PIT-SILV`, `ASPH-NURB`, `TRM-NRM`), fixing pit-exit / track-section falls into the void across stock & modded AC1 tracks.
+  - Separated invisible AC1 physics meshes (`renderable=False` / `visible=False`) into official Kunos **`physics_only = True`** (`tags=["SMesh", "not_renderable", "collidable"]`, `editor/default.material`) chunks instead of rendering them on top of the visual asphalt — eliminating massive road texture flickering (Z-fighting).
+  - Hidden AC1's invisible engine locator cubes (`AC_PIT_*`, `AC_START_*`, `AC_HOTLAP_START*`, `AC_TIME_*`, `AC_AUDIO_*`) and duplicate `AC_CREW_*_LODB*` meshes, deduplicated spawn empties, lifted coplanar road decals (`groove` / `skid` / `depth_mode=1`) by `+1.5 cm`, enabled `useFullPrecisionUvs=True` & infinite `lodOut` for track geometry, fixed `ksGrass` / `ksTree` foliage alpha & `txMask` fallback, and added automatic `(AC1)` registry disambiguation when a track shares a name with a vanilla AC EVO circuit (`Monza (AC1)`, `Imola (AC1)`, `Laguna Seca (AC1)`). Verified end-to-end across **14 tracks/layouts** with 100% 3D raycast collider coverage under pitboxes, grids, `fast_lane.ai`, and `pit_lane.ai`.
+- **Full Bilingual UI (`English / 中文`) & Venv Launchers (v0.16.0)**: Automatically detects your Windows display language on first launch (English on non-Chinese Windows, Chinese on Chinese Windows) and provides a live 1-click **`EN / 中文`** topbar toggle saved to `%LOCALAPPDATA%\ac2evo\settings.json`. Incorporates English UI translations, Qt layout polish, and `run_gui_from_source.bat` / `.ps1` virtual-environment launchers contributed by [Jashen Low](https://github.com/jashenlow) (PR #1) alongside full Chinese support and bilingual portable release guides.
 - **Mod Tracks Now Visible in AC EVO `0.10.2+` (New in v0.16.0)**: Reverse-engineered `AssettoCorsaEVO.exe` VFS mounting and fixed all three causes of invisible mod tracks: (1) sets `test_stage = Content_TestStage_LiveContent (10)` and emits the official 5-row `TrackContainersContentData` layout (`No Game Mode`, `Race`, `Time Attack`, `Hotlap`, `Hotstint`); (2) emits official `{track_slug}-{layout_slug}` UI trackmap & thumbnail slugs; and (3) adds an atomic, zero-payload-edit, bit-for-bit SHA-256 reversible **Track Registry Hook** in Station 2 (redirecting only the 3 `system\track*.table` footer paths in `content.kspkg` so `mods\ac2evo_tracks_registry.kspkg` is no longer shadowed, with 1-click **Restore Vanilla `content.kspkg`** and automatic restoration when all mod tracks are removed).
 - **Steam Launch Permission Fix (New in v0.16.0)**: Launching Assetto Corsa EVO from the app now invokes `steam://rungameid/3058630` instead of spawning `AssettoCorsaEVO.exe` directly, resolving Steam's `"User has not permission to run this product"` error.
 - **Stock AC1 Dashboard Displays Fixed (New in v0.16.0)**: Upgraded `discover_display_meshes()` with priority-ranked 3D `DISPLAY_DATA` node proximity matching, glass/multilayer/analog-dial guards, and an automatic synthetic planar Coherent UI `INT_DISPLAY` quad fallback when an AC1 LCD is merged into a monolithic cockpit mesh — bringing live cockpit telemetry to stock Kunos AC1 cars (Ferrari 458, LaFerrari, Aventador SV, SLS AMG, 911 GT3 RS, Lotus Exige 240, BMW M3 E92, GT-R, MX-5 ND, Abarth 500, etc.) without touching analog dials.
@@ -173,7 +177,7 @@ python scripts/build_release_package.py
 
 #### 方式一：下载绿色免安装 EXE（推荐，无需 Python）
 
-1. 前往 **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)** 下载最新 `AC2EVO_Converter_v0.16.0_win64.zip`。
+1. 前往 **[Releases](https://github.com/ArakiW/ac2evo-converter/releases)** 下载最新 `AC2EVO_Converter_v0.16.1_win64.zip`。
 2. **完整解压**到任意目录（保持 `AC2EVO_Converter.exe` 与同级 `_internal` 文件夹在一起）。
 3. 双击 `AC2EVO_Converter.exe` 启动 **100% 纯原生 Qt 6 + OpenGL 3.3 桌面客户端** `ac2evo Studio`（零浏览器、零微软 Edge、零 WebView2、零本地端口；首次启动自动跟随 Windows 系统语言显示中文/英文，顶栏支持一键实时切换 **`EN / 中文`**；如需旧版 Tkinter 界面，可带 `--legacy-tk` 参数运行）。
 4. 支持直接把 AC1 车辆/赛道**整个文件夹**、`.zip` 或成品 `.kspkg` / `.json` 拖进窗口安装或预选，也可在左侧本地库批量勾选一键转换。
@@ -226,9 +230,13 @@ python -m ac2evo convert ks_pagani_huayra_bc --workspace
 python scripts/build_release_package.py
 ```
 
-### ✨ 当前版本核心特性（v0.16.0）
+### ✨ 当前版本核心特性（v0.16.1）
 
-- **完整中英双语界面（`中文 / English`）与源码 venv 一键启动（v0.16.0 新增）**：首次启动自动检测 Windows 显示语言（中文系统默认中文、海外系统默认英文），顶栏提供一键实时切换 **`EN / 中文`** 并持久化保存到 `%LOCALAPPDATA%\ac2evo\settings.json`。完整吸纳社区 PR #1（[Jashen Low](https://github.com/jashenlow)）的英文 UI 翻译、Qt 缩窄窗口排版修复与 `run_gui_from_source.bat` / `.ps1` 虚拟环境启动脚本，同时保留 100% 完整中文界面与双语绿色版说明。
+- **赛道物理碰撞体、官方 `physics_only` 防闪烁与全精度 UV 修复（v0.16.1 新增）**：
+  - 升级 `_classify_track_mesh_surface()`，完整支持 AC1 带前导 `0` 的正整数碰撞体前缀（`01ROAD`、`01PITS-VAL`、`02SAND`、`01WALL`、`001ROAD` 等）以及带连字符的 `surfaces.ini` 表面键名（`PITS-VAL`、`GRS-CUT-A`、`MONZA-ASPH`、`TARMAC-IMA`、`ASPH-SPA_BLACK_`、`PIT-SILV`、`ASPH-NURB`、`TRM-NRM`），彻底修复 Vallelunga 等赛道开出维修区掉进虚空问题。
+  - 将 AC1 中标记为不可见的高精物理路面网格（`renderable=False` / `visible=False`）独立打包为官方规范的 **`physics_only = True`** 仅物理分块（`tags=["SMesh", "not_renderable", "collidable"]`、`editor/default.material`），彻底消除物理路面与视觉沥青重面导致的剧烈贴图闪烁（Z-fighting）。
+  - 自动隐藏 AC1 不可见定位方块（`AC_PIT_*`、`AC_START_*`、`AC_HOTLAP_START*`、`AC_TIME_*`、`AC_AUDIO_*`）与重叠 `AC_CREW_*_LODB*`、出生点去重、同平面胎痕（`groove`/`skid`/`depth_mode=1`）自动抬升 `+1.5 cm` 防重面、启用赛道 `useFullPrecisionUvs=True` 与无限 `lodOut` 视距、修复 `ksGrass`/`ksTree` 双面与 `txMask` 防误用，并为与 AC EVO 原版重名的赛道自动消歧（如 `Monza (AC1)`、`Imola (AC1)`、`Laguna Seca (AC1)`）。已通过 14 条赛道/布局端到端转换与 100% 3D 射线碰撞覆盖校验。
+- **完整中英双语界面（`中文 / English`）与源码 venv 一键启动（v0.16.0）**：首次启动自动检测 Windows 显示语言（中文系统默认中文、海外系统默认英文），顶栏提供一键实时切换 **`EN / 中文`** 并持久化保存到 `%LOCALAPPDATA%\ac2evo\settings.json`。完整吸纳社区 PR #1（[Jashen Low](https://github.com/jashenlow)）的英文 UI 翻译、Qt 缩窄窗口排版修复与 `run_gui_from_source.bat` / `.ps1` 虚拟环境启动脚本，同时保留 100% 完整中文界面与双语绿色版说明。
 - **彻底修复 AC EVO `0.10.2+` Mod 赛道不显示（v0.16.0 新增）**：逆向定位 `AssettoCorsaEVO.exe` VFS 挂载顺序并同步修复三大根因：（1）补齐 `TrackContainersContentData` 必需的 `test_stage = Content_TestStage_LiveContent (10)` 与官方 5 行游戏模式记录（`No Game Mode` / `Race` / `Time Attack` / `Hotlap` / `Hotstint`）；（2）同步输出官方 `{track_slug}-{layout_slug}` 赛道缩略图与小地图命名；（3）在赛道工位新增原子化、零数据修改、可逐字节 SHA-256 无损还原的 3 条目 **Track Registry Hook**（仅在 `content.kspkg` 索引尾将内置 `system\track*.table` 重定向，避免覆盖 `mods\ac2evo_tracks_registry.kspkg`，支持一键「恢复原版 `content.kspkg`」，且当自定义赛道全部移除时自动恢复原版）。
 - **修复软件内启动 AC EVO 报 Steam 权限错误（v0.16.0 新增）**：点击「启动游戏」改为通过 `steam://rungameid/3058630` 拉起游戏，彻底解决直接启动 `.exe` 触发的 `"User has not permission to run this product"` 报错。
 - **修复 AC1 原厂车座舱数显不亮（v0.16.0 新增）**：升级 `discover_display_meshes()` 为基于 `DISPLAY_DATA` 3D 空间坐标的优先级邻近匹配，拦截玻璃、多层材质与机械表盘误绑，并在原车 LCD 被合并进大仪表台网格时自动在 `DISPLAY_DATA` 生成贴合平面的合成 Coherent UI `INT_DISPLAY` 屏幕（实测覆盖 Ferrari 458、LaFerrari、Aventador SV、SLS AMG、911 GT3 RS、Lotus Exige 240、BMW M3 E92、GT-R、MX-5 ND、Abarth 500 等原厂车）。
